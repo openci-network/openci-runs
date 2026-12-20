@@ -17,7 +17,7 @@ Trigger: `workflow_dispatch` only, with four required string inputs.
 | `run_id` | UUID |
 | `timeout_sec` | integer `1..300` |
 
-The run is named `OpenCI <run_id>`; the single job is named `OpenCI` and runs on
+The run is named `OpenCI <run_id> <repo>@<sha>`; the single job is named `OpenCI` and runs on
 `[self-hosted, fishbowl]` with a 5-minute limit.
 
 The result is exactly one log line:

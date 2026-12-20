@@ -1,5 +1,5 @@
 name: OpenCI
-run-name: 'OpenCI ${{ inputs.run_id }}'
+run-name: "OpenCI ${{ inputs.run_id }} ${{ inputs.repo }}@${{ inputs.sha }}"
 
 on:
   workflow_dispatch:
