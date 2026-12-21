@@ -2407,7 +2407,15 @@ async function runBatchJob(cfg, req, signal) {
     if (timeoutSec < 1) {
       return noted(withNote("error", "", `${TOO_LARGE} downloading and unpacking took ${Math.round(elapsedSec)}s of the ${cfg.jobBudgetSec}s job budget`));
     }
-    return noted(await run(timeoutSec));
+    const result = await run(timeoutSec);
+    if (command === null && cfg.proxy && result.log.endsWith(`${NEEDS_DOWNLOADS}
+`)) {
+      const fallback = deriveCommand(srcDir, files, { sha: req.ref.sha, repository: `${req.ref.owner}/${req.ref.name}` }) ?? "go test ./...";
+      const left = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, (performance.now() - started) / 1000) - Math.ceil((performance.now() - started) / 1000 - elapsedSec);
+      if (fallback !== null && left >= 1)
+        return noted(await runCommandJob(cfg, { jobDir: dir, srcDir, command: fallback, timeoutSec: left, signal }));
+    }
+    return noted(result);
   } catch (e) {
     return withNote("error", "", e.message);
   } finally {
