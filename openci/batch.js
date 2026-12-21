@@ -33,6 +33,7 @@ function rustupInstall({ toolchain = "stable", components = [], targets = [] } =
     "{ rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install; }"
   ].join(" && ");
 }
+var CHECKOUT_GIT = '{ openci_need git git ca-certificates >/dev/null 2>&1 || echo "[openci] note: git could not be installed; continuing without a git repository"; } && { ! command -v git >/dev/null 2>&1 || [ -d .git ] || { git config --global --add safe.directory "*" && git init -q && git add -A && git -c user.name=openci -c user.email=runner@openci.network commit -q --no-verify -m "OpenCI checkout of $GITHUB_SHA"; }; }';
 var UV_INSTALL = 'openci_need curl && curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"';
 var DENO_INSTALL = 'openci_need curl && openci_need unzip && curl -fsSL https://deno.land/install.sh | sh && export PATH="$HOME/.deno/bin:$PATH"';
 
@@ -1066,7 +1067,7 @@ function mapAction(uses, inputs, ctx) {
   }
   if (action === "actions/checkout") {
     const other = inputs.repository && inputs.repository.toLowerCase() !== ctx.repository.toLowerCase();
-    return other ? { outcome: "skipped", detail: `checks out another repository (${oneLine(inputs.repository)})` } : { outcome: "mapped", detail: "source is already at /work" };
+    return other ? { outcome: "skipped", detail: `checks out another repository (${oneLine(inputs.repository)})` } : { outcome: "mapped", detail: "source is already at /work (made a git repository)", command: CHECKOUT_GIT };
   }
   if (action === "dtolnay/rust-toolchain" || action === "actions-rs/toolchain" || action === "actions-rust-lang/setup-rust-toolchain") {
     const toolchain = inputs.toolchain || (/^(stable|beta|nightly(-[\d-]+)?|\d+\.\d+(\.\d+)?)$/.test(ref) ? ref : "stable");
