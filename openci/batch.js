@@ -2280,6 +2280,180 @@ function toJobResult(result, timeoutSec, memoryBytes) {
   }
 }
 
+// runner/src/direct-net.ts
+import { lookup } from "dns/promises";
+import { isIP, connect, createServer as createServer2 } from "net";
+var DENY_PORTS = new Set([25, 465, 587, 2525, 3333, 3334, 3335, 4444, 5555, 7777, 8888, 9999, 14433, 14444, 45560, 45700]);
+var DENY_DOMAINS = [
+  "nanopool.org",
+  "supportxmr.com",
+  "minexmr.com",
+  "moneroocean.stream",
+  "hashvault.pro",
+  "herominers.com",
+  "2miners.com",
+  "f2pool.com",
+  "nicehash.com",
+  "unmineable.com",
+  "c3pool.com",
+  "xmrpool.eu",
+  "minergate.com",
+  "ethermine.org",
+  "viabtc.com",
+  "antpool.com",
+  "poolin.com",
+  "kryptex.network",
+  "zpool.ca",
+  "mining-dutch.nl"
+];
+var MAX_CONNECTIONS2 = 256;
+var MAX_HEAD_BYTES = 16 * 1024;
+function v4(ip) {
+  return ip.split(".").map(Number);
+}
+function blockedAddress(ip) {
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mapped)
+    return blockedAddress(mapped[1]);
+  if (isIP(ip) === 4) {
+    const [a = 0, b = 0] = v4(ip);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168;
+  }
+  const lower = ip.toLowerCase();
+  return lower === "::" || lower === "::1" || /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower) || lower.startsWith("ff");
+}
+function deniedTarget(host, port) {
+  const name = host.toLowerCase().replace(/\.$/, "");
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    return "bad port";
+  if (DENY_PORTS.has(port))
+    return `port ${port} is blocked`;
+  if (DENY_DOMAINS.some((d) => name === d || name.endsWith(`.${d}`)))
+    return "mining pool";
+  if (isIP(name) && blockedAddress(name))
+    return "private or metadata address";
+  return null;
+}
+function parseHostPort(text, defaultPort) {
+  const m = /^\[([0-9a-fA-F:.]+)\](?::(\d+))?$/.exec(text) ?? /^([^:\s/]+)(?::(\d+))?$/.exec(text);
+  return m ? { host: m[1], port: m[2] ? Number(m[2]) : defaultPort } : null;
+}
+async function open(host, port) {
+  const why = deniedTarget(host, port);
+  if (why)
+    return why;
+  let address;
+  try {
+    address = isIP(host) ? host : (await lookup(host)).address;
+  } catch {
+    return "name does not resolve";
+  }
+  if (blockedAddress(address))
+    return "private or metadata address";
+  return await new Promise((resolve) => {
+    const socket = connect({ host: address, port });
+    socket.once("connect", () => resolve(socket));
+    socket.once("error", () => resolve("connection failed"));
+  });
+}
+async function startDirectNet(socketPath) {
+  const live = new Set;
+  const server = createServer2((client) => {
+    live.add(client);
+    let head = Buffer.alloc(0);
+    let upstream = null;
+    const close = () => {
+      client.destroy();
+      upstream?.destroy();
+      live.delete(client);
+      if (upstream)
+        live.delete(upstream);
+    };
+    const refuse = (why) => {
+      client.end(`HTTP/1.1 403 Forbidden\r
+Content-Type: text/plain\r
+Connection: close\r
+\r
+OpenCI runner: ${why}
+`);
+    };
+    client.on("error", close).on("close", close);
+    const onData = (chunk) => {
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf(`\r
+\r
+`);
+      if (end < 0) {
+        if (head.length > MAX_HEAD_BYTES)
+          refuse("request head too large");
+        return;
+      }
+      client.off("data", onData);
+      client.pause();
+      const lines = head.subarray(0, end).toString("latin1").split(`\r
+`);
+      const [method = "", target = "", version = "HTTP/1.1"] = (lines[0] ?? "").split(" ");
+      const rest = head.subarray(end + 4);
+      (async () => {
+        if (method === "CONNECT") {
+          const hp = parseHostPort(target, 443);
+          if (!hp)
+            return refuse("bad CONNECT target");
+          const s = await open(hp.host, hp.port);
+          if (typeof s === "string")
+            return refuse(s);
+          upstream = s;
+          live.add(s);
+          s.on("error", close).on("close", close);
+          client.write(`HTTP/1.1 200 Connection established\r
+\r
+`);
+          if (rest.length)
+            s.write(rest);
+        } else {
+          let url;
+          try {
+            url = new URL(target);
+          } catch {
+            return refuse("only absolute-form proxy requests are accepted");
+          }
+          if (url.protocol !== "http:")
+            return refuse("only http:// URLs without CONNECT");
+          const s = await open(url.hostname.replace(/^\[|\]$/g, ""), Number(url.port || 80));
+          if (typeof s === "string")
+            return refuse(s);
+          upstream = s;
+          live.add(s);
+          s.on("error", close).on("close", close);
+          const headers = lines.slice(1).filter((l) => !/^(proxy-[a-z-]+|connection|keep-alive):/i.test(l));
+          s.write(Buffer.concat([Buffer.from(`${method} ${url.pathname}${url.search} ${version}\r
+${headers.join(`\r
+`)}\r
+Connection: close\r
+\r
+`, "latin1"), rest]));
+        }
+        client.pipe(upstream);
+        upstream.pipe(client);
+        client.resume();
+      })();
+    };
+    client.on("data", onData);
+  });
+  server.maxConnections = MAX_CONNECTIONS2;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  return {
+    stop: () => new Promise((resolve) => {
+      server.close(() => resolve());
+      for (const socket of live)
+        socket.destroy();
+    })
+  };
+}
+
 // runner/src/command-job.ts
 async function runCommandJob(cfg, job) {
   if (!cfg.rootfs)
@@ -2289,7 +2463,7 @@ async function runCommandJob(cfg, job) {
   try {
     const rootfs = await prepareRootfs({ jobDir: job.jobDir, rootfs: cfg.rootfs, runtimes: cfg.runtimes, bunBinary: process.execPath, proxySocket, limits: cfg.limits });
     if (cfg.proxy && proxySocket)
-      relay = await startProxyRelay(proxySocket, cfg.proxy);
+      relay = cfg.proxy === "direct" ? await startDirectNet(proxySocket) : await startProxyRelay(proxySocket, cfg.proxy);
     const result = await runInSandbox({ bwrapPath: cfg.bwrapPath, prlimitPath: cfg.prlimitPath, workDir: cfg.workDir, limits: cfg.limits }, { srcDir: job.srcDir, statusFile: join5(job.jobDir, "status.jsonl"), argv: ["/bin/bash", `${SANDBOX_HELPERS}/entry.sh`, job.command], timeoutSec: job.timeoutSec, signal: job.signal, rootfs });
     return toJobResult(result, job.timeoutSec, cfg.limits.memoryBytes);
   } finally {
@@ -2390,8 +2564,11 @@ async function runBatchJob(cfg, req, signal) {
 ` : "";
     const noted = (r) => scanNote ? { ...r, log: scanNote + r.log } : r;
     const explicit = chooseCommand(srcDir, files, req.command);
-    const plan = explicit === null ? detectProject(files) : null;
-    const command = explicit ?? (plan ? null : deriveCommand(srcDir, files, { sha: req.ref.sha, repository: `${req.ref.owner}/${req.ref.name}` }));
+    const detected = explicit === null ? detectProject(files) : null;
+    const goOnline = detected?.ecosystem === "go" && cfg.proxy !== null && files.some(({ path }) => path === "go.sum");
+    const plan = goOnline ? null : detected;
+    const derive = () => deriveCommand(srcDir, files, { sha: req.ref.sha, repository: `${req.ref.owner}/${req.ref.name}` });
+    const command = explicit ?? (plan ? null : derive() ?? (goOnline ? "go test ./..." : null));
     let run;
     if (command !== null) {
       run = (timeoutSec) => runCommandJob(cfg, { jobDir: dir, srcDir, command, timeoutSec, signal });
@@ -2411,7 +2588,7 @@ async function runBatchJob(cfg, req, signal) {
     const result = await run(timeoutSec);
     if (command === null && cfg.proxy && result.log.endsWith(`${NEEDS_DOWNLOADS}
 `)) {
-      const fallback = deriveCommand(srcDir, files, { sha: req.ref.sha, repository: `${req.ref.owner}/${req.ref.name}` }) ?? "go test ./...";
+      const fallback = derive() ?? "go test ./...";
       const left = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, (performance.now() - started) / 1000) - Math.ceil((performance.now() - started) / 1000 - elapsedSec);
       if (fallback !== null && left >= 1)
         return noted(await runCommandJob(cfg, { jobDir: dir, srcDir, command: fallback, timeoutSec: left, signal }));
@@ -2526,7 +2703,7 @@ function loadBatchConfig(env) {
     runtimes,
     jobBudgetSec: intEnv(env, "OPENCI_JOB_BUDGET_SEC", 0, 0, 3600),
     rootfs: env.OPENCI_ROOTFS ? rootfsDir(env.OPENCI_ROOTFS) : null,
-    proxy: proxyTarget(env)
+    proxy: env.OPENCI_NETWORK === "direct" ? "direct" : proxyTarget(env)
   };
 }
 
