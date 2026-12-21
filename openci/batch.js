@@ -34,6 +34,7 @@ function rustupInstall({ toolchain = "stable", components = [], targets = [] } =
   ].join(" && ");
 }
 var CHECKOUT_GIT = '{ openci_need git git ca-certificates >/dev/null 2>&1 || echo "[openci] note: git could not be installed; continuing without a git repository"; } && { ! command -v git >/dev/null 2>&1 || [ -d .git ] || { git config --global --add safe.directory "*" && git init -q && git add -A && git -c user.name=openci -c user.email=runner@openci.network commit -q --no-verify -m "OpenCI checkout of $GITHUB_SHA"; }; }';
+var BINSTALL_INSTALL = "openci_need curl && { command -v cargo-binstall >/dev/null 2>&1 || curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash >&2; }";
 var UV_INSTALL = 'openci_need curl && curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"';
 var DENO_INSTALL = 'openci_need curl && openci_need unzip && curl -fsSL https://deno.land/install.sh | sh && export PATH="$HOME/.deno/bin:$PATH"';
 
@@ -1156,7 +1157,7 @@ function resolveEnv(block, state, notes) {
   return resolved;
 }
 var exportLines = (env) => Object.entries(env).map(([name, value]) => `export ${name}=${sq(value)}`);
-var NOT_NEEDED = ["taiki-e/install-action", "swatinem/rust-cache", "actions/cache", "actions/upload-artifact", "codecov/"];
+var NOT_NEEDED = ["swatinem/rust-cache", "actions/cache", "actions/upload-artifact", "codecov/"];
 var RUNTIME_NOTES = {
   "actions/setup-go": { label: "Go", key: "go-version", version: "go version" },
   "actions/setup-node": { label: "Node", key: "node-version", version: "node --version" },
@@ -1180,6 +1181,13 @@ function mapAction(uses, inputs, ctx) {
     const toolchain = inputs.toolchain || (/^(stable|beta|nightly(-[\d-]+)?|\d+\.\d+(\.\d+)?)$/.test(ref) ? ref : "stable");
     const list = (text) => (text ?? "").split(/[\s,]+/).filter(Boolean);
     return { outcome: "mapped", detail: `rustup toolchain ${toolchain}`, command: rustupInstall({ toolchain, components: list(inputs.components), targets: list(inputs.targets ?? inputs.target) }) };
+  }
+  if (action === "taiki-e/install-action") {
+    const spec = inputs.tool ?? (/^v\d/.test(ref) ? "" : ref);
+    const tools = spec.split(/[\s,]+/).filter(Boolean).map((t) => t.replace(/@latest$/, ""));
+    if (tools.length === 0 || !tools.every((t) => /^[A-Za-z0-9._-]+(@[A-Za-z0-9.+_-]+)?$/.test(t)))
+      return { outcome: "skipped", detail: `unsupported tool list ${oneLine(spec)}` };
+    return { outcome: "mapped", detail: `cargo-binstall ${tools.join(" ")}`, command: `${BINSTALL_INSTALL} && cargo-binstall --no-confirm ${tools.map(sq).join(" ")} >&2` };
   }
   if (action === "astral-sh/setup-uv")
     return { outcome: "mapped", detail: "uv installed with the astral.sh installer", command: UV_INSTALL };
