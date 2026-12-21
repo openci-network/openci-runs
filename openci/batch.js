@@ -27,7 +27,8 @@ function rustupInstall({ toolchain = "stable", components = [], targets = [] } =
   ];
   return [
     "openci_need curl",
-    "openci_need cc gcc libc6-dev",
+    "openci_need cc gcc libc6-dev make g++ pkg-config",
+    "openci_need make",
     `curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- ${args.join(" ")}`,
     'export PATH="$HOME/.cargo/bin:$PATH"',
     "{ rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install; }"
