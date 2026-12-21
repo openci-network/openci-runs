@@ -1793,6 +1793,13 @@ function shadowHostLibraries(runtimeRoot, mountPoint, rootDir) {
   const debianLibs = join4(rootDir, DEBIAN_LIB_DIR);
   return readdirSync3(libDir).filter((name) => existsSync2(join4(debianLibs, name))).map((name) => ({ hostPath: realpathSync(join4(debianLibs, name)), sandboxPath: `${mountPoint}/lib/${name}` }));
 }
+function buildJobs(cpus, memoryBytes) {
+  return Math.max(1, Math.min(cpus, Math.floor(memoryBytes / (2 * 1024 * 1024 * 1024))));
+}
+function buildJobsEnv(jobs) {
+  const n = String(jobs);
+  return { MAKEFLAGS: `-j${n}`, CARGO_BUILD_JOBS: n, CMAKE_BUILD_PARALLEL_LEVEL: n, SCONSFLAGS: `-j${n}`, OMP_NUM_THREADS: n };
+}
 function sandboxEnv(input, mountPoints, hasCa) {
   const path = [...mountPoints.map((m) => `${m}/bin`), "/opt/bun/bin", "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"].join(":");
   const env = {
@@ -1804,7 +1811,8 @@ function sandboxEnv(input, mountPoints, hasCa) {
     DEBIAN_FRONTEND: "noninteractive",
     CI: "true",
     GOMAXPROCS: String(input.limits.cpus),
-    GOTOOLCHAIN: "local"
+    GOTOOLCHAIN: "local",
+    ...buildJobsEnv(buildJobs(input.limits.cpus, input.limits.memoryBytes))
   };
   if (hasCa)
     Object.assign(env, { SSL_CERT_FILE: SANDBOX_CA_BUNDLE, CURL_CA_BUNDLE: SANDBOX_CA_BUNDLE, REQUESTS_CA_BUNDLE: SANDBOX_CA_BUNDLE, GIT_SSL_CAINFO: SANDBOX_CA_BUNDLE });
@@ -1883,7 +1891,7 @@ var baseArgs = (env, rootIdentity) => [
   "--unshare-uts",
   "--unshare-cgroup",
   ...rootIdentity ? ["--uid", "0", "--gid", "0"] : [],
-  "--disable-userns",
+  ...rootIdentity ? [] : ["--disable-userns"],
   "--die-with-parent",
   "--new-session",
   "--hostname",
@@ -2694,6 +2702,11 @@ function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
 var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (auto-detection needs go.mod, package.json/Python tests, a Makefile test target, or a repo workflow)";
 var GO_OFFLINE = /module lookup disabled by GOPROXY=off|missing go\.sum entry for module/;
 var NEEDS_DOWNLOADS = "no supported test layout: dependencies must be downloaded, which the offline template does not do yet";
+var NEEDS_BIGGER = "no supported test layout: needs a bigger runner (the build ran out of memory on this one)";
+var OUT_OF_MEMORY = /memory limit of \d+ bytes exceeded|Killed signal terminated program|virtual memory exhausted|Cannot allocate memory|fatal error: Killed|out of memory|oom-kill/i;
+function outOfMemory(result) {
+  return result.status !== "passed" && OUT_OF_MEMORY.test(result.log) ? withNote("error", result.log, NEEDS_BIGGER) : result;
+}
 function removeJobDir(dir) {
   try {
     rmSync2(dir, { recursive: true, force: true });
@@ -2759,9 +2772,9 @@ async function runBatchJob(cfg, req, signal) {
       const fallback = derive() ?? "go test ./...";
       const left = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, (performance.now() - started) / 1000) - Math.ceil((performance.now() - started) / 1000 - elapsedSec);
       if (fallback !== null && left >= 1)
-        return noted(await runCommandJob(cfg, { jobDir: dir, srcDir, command: fallback, timeoutSec: left, signal }));
+        return noted(outOfMemory(await runCommandJob(cfg, { jobDir: dir, srcDir, command: fallback, timeoutSec: left, signal })));
     }
-    return noted(result);
+    return noted(outOfMemory(result));
   } catch (e) {
     return noted(withNote("error", "", e.message));
   } finally {
