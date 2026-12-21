@@ -1269,6 +1269,13 @@ openci_load() {
 }
 sudo() { while [ $# -gt 0 ]; do case "$1" in -E|-n|-H|-S) shift ;; *) break ;; esac; done; "$@"; }
 sysctl() { case " $* " in *" -w "*|*=*) echo "[openci] note: sysctl $* ignored (the sandbox cannot change the host kernel)"; return 0 ;; esac; command sysctl "$@"; }
+# Debian 12 ships ripgrep 13, which exits 2 when its pipe closes early (rg --version | head -1 under pipefail); GitHub's Ubuntu runners ship 14, which does not.
+apt-get() { command apt-get "$@" || return; case " $* " in *" install "*" ripgrep"*) openci_ripgrep14 ;; esac; }
+openci_ripgrep14() {
+  local v deb="$RUNNER_TEMP/ripgrep14.deb"; v=$(command rg --version 2>/dev/null) || return 0
+  case "$v" in "ripgrep 13."*) ;; *) return 0 ;; esac
+  curl -fsSL -o "$deb" https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep_14.1.1-1_amd64.deb && dpkg -i "$deb" >/dev/null && echo "[openci] note: ripgrep 14 installed to match GitHub runners" >&2
+}
 # Tools preinstalled on GitHub's Ubuntu runners are installed the first time a step calls one.
 command_not_found_handle() {
   case "$1" in
@@ -1279,7 +1286,7 @@ command_not_found_handle() {
   echo "bash: $1: command not found" >&2
   return 127
 }
-export -f sudo sysctl command_not_found_handle openci_need openci_note
+export -f sudo sysctl apt-get openci_ripgrep14 command_not_found_handle openci_need openci_note
 # The mounted Node is read-only; npm install -g goes to the writable /usr/local like on GitHub runners.
 export PATH="$HOME/.cargo/bin:$PATH" NPM_CONFIG_PREFIX=/usr/local
 export RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_NAME=openci RUNNER_TEMP=${RUNNER_TEMP} GITHUB_WORKSPACE=${WORKSPACE} GITHUB_EVENT_NAME=push
