@@ -2704,8 +2704,14 @@ var GO_OFFLINE = /module lookup disabled by GOPROXY=off|missing go\.sum entry fo
 var NEEDS_DOWNLOADS = "no supported test layout: dependencies must be downloaded, which the offline template does not do yet";
 var NEEDS_BIGGER = "no supported test layout: needs a bigger runner (the build ran out of memory on this one)";
 var OUT_OF_MEMORY = /memory limit of \d+ bytes exceeded|Killed signal terminated program|virtual memory exhausted|Cannot allocate memory|fatal error: Killed|out of memory|oom-kill/i;
+var NO_NESTED_SANDBOX = "no supported test layout: this runner cannot start a sandbox inside the job (nested user namespaces are blocked on the host)";
+var NESTED_REFUSED = /bwrap: Creating new namespace failed|unshare failed: Operation not permitted|write failed \/proc\/self\/uid_map/;
 function outOfMemory(result) {
-  return result.status !== "passed" && OUT_OF_MEMORY.test(result.log) ? withNote("error", result.log, NEEDS_BIGGER) : result;
+  if (result.status === "passed")
+    return result;
+  if (OUT_OF_MEMORY.test(result.log))
+    return withNote("error", result.log, NEEDS_BIGGER);
+  return NESTED_REFUSED.test(result.log) ? withNote("error", result.log, NO_NESTED_SANDBOX) : result;
 }
 function removeJobDir(dir) {
   try {
