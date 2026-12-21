@@ -862,6 +862,8 @@ function parseBatchArgs(argv, maxTimeoutSec) {
 function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
   return jobBudgetSec > 0 ? Math.min(requestedSec, Math.floor(jobBudgetSec - elapsedSec)) : requestedSec;
 }
+var GO_OFFLINE = /module lookup disabled by GOPROXY=off|missing go\.sum entry for module/;
+var NEEDS_DOWNLOADS = "no supported test layout: dependencies must be downloaded, which the offline template does not do yet";
 var NO_LAYOUT = "no supported test layout: need go.mod, or package.json with test/*.js or *.test.js, or test*.py under src/ or tests/";
 async function runBatchJob(cfg, req, signal) {
   let jobDir;
@@ -890,6 +892,9 @@ async function runBatchJob(cfg, req, signal) {
     const passed = passedTests(plan.ecosystem, result.log);
     if (result.status === "passed" && passed !== null && passed < 1)
       return withNote("failed", result.log, "no passing tests were executed");
+    if (result.status === "failed" && plan.ecosystem === "go" && GO_OFFLINE.test(result.log)) {
+      return withNote("error", scanNote + result.log, NEEDS_DOWNLOADS);
+    }
     return scanNote ? { ...result, log: scanNote + result.log } : result;
   } catch (e) {
     return withNote("error", "", e.message);
