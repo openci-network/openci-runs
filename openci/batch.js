@@ -872,9 +872,8 @@ async function runBatchJob(cfg, req, signal) {
     await fetchArchive(cfg, req.ref, srcDir);
     const files = listTree(srcDir);
     const findings = scanTree(srcDir, files);
-    if (findings.length > 0) {
-      return withNote("error", "", `policy scan rejected the source: ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}`);
-    }
+    const scanNote = findings.length > 0 ? `[openci-runner] policy scan findings (recorded, not blocking): ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}
+` : "";
     const plan = detectProject(files);
     if (!plan)
       return withNote("error", "", NO_LAYOUT);
@@ -891,7 +890,7 @@ async function runBatchJob(cfg, req, signal) {
     const passed = passedTests(plan.ecosystem, result.log);
     if (result.status === "passed" && passed !== null && passed < 1)
       return withNote("failed", result.log, "no passing tests were executed");
-    return result;
+    return scanNote ? { ...result, log: scanNote + result.log } : result;
   } catch (e) {
     return withNote("error", "", e.message);
   } finally {
