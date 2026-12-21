@@ -8,17 +8,19 @@ Actions token, and does not check out any repository.
 
 ## Contract
 
-Trigger: `workflow_dispatch` only, with four required string inputs.
+Trigger: `workflow_dispatch` only, with four required and two optional string inputs.
 
 | Input | Format |
 | --- | --- |
 | `repo` | `owner/name` of a **public** GitHub repository |
 | `sha` | full 40-character lowercase hex commit id |
 | `run_id` | UUID |
-| `timeout_sec` | integer `1..300` |
+| `timeout_sec` | integer `1..3600` |
+| `command_b64` | optional: base64 of a shell command (at most 4096 bytes, at most 8192 base64 characters) |
+| `proxy_token` | optional: opaque token, `[A-Za-z0-9._-]`, at most 256 characters |
 
 The run is named `OpenCI <run_id> <repo>@<sha>`; the single job is named `OpenCI` and runs on
-`[self-hosted, fishbowl]` with a 5-minute limit.
+`[self-hosted, fishbowl]` with a 61-minute limit.
 
 The result is exactly one log line:
 
@@ -42,7 +44,8 @@ sandbox available). The workflow succeeds only for `passed`; the other two statu
 3. `batch.js` is the OpenCI runner's `batch.ts` bundled for Bun. It downloads the commit archive
    unauthenticated from `codeload.github.com` (no redirects, size and entry limits, no links or
    path escapes), applies a static policy scan, picks one project type and runs one fixed command in
-   the sandbox. There is no shell, no workflow of the tested repository and no dependency install.
+   the sandbox. Without a command there is no shell, no workflow of the tested repository and no
+   dependency install.
 
 | Detected | Command inside the sandbox |
 | --- | --- |
@@ -52,16 +55,52 @@ sandbox available). The workflow succeeds only for `passed`; the other two statu
 
 Node and Python need at least one passing test. Go follows `go test`.
 
+### Command mode
+
+A command replaces the detection above. The `command_b64` input wins; otherwise `.openci.yml` at the
+repository root is used:
+
+```yaml
+command: make test   # string, at most 4096 bytes
+image: debian        # optional; the only value
+```
+
+Any other key is an `error`. The command runs as `/bin/bash -lc <command>` in the same bubblewrap
+(or Docker) sandbox, but on a full Debian bookworm-slim root filesystem that is a fresh writable
+copy per job, so `apt-get`, `pip` or `cargo` can install into it. The pinned Go, Node, Python and
+Bun runtimes are mounted read-only at `/opt/*` and put on `PATH`; the source is writable at `/work`.
+Exit code 0 is `passed`, anything else is `failed`; no passing-test count is checked. The job is
+uid 0 of its own single-id user namespace, with no capabilities and nothing mapped to host root.
+
+The network namespace stays empty. The only way out is a unix socket to a relay on the runner that
+opens TLS to the OpenCI proxy (`OPENCI1 <token>` preamble, then an ordinary HTTP forward proxy), which
+only reaches allowlisted package registries. A forwarder inside the sandbox exposes it at
+`127.0.0.1:3128` (`http_proxy`, `https_proxy`, apt and cargo are configured). The token never enters
+the sandbox. Without `proxy_token` the command runs offline.
+
+When there is no command, the pinned Go, Node and Python templates run first if they recognise the
+layout. Otherwise the runner derives a script from the repository's GitHub Actions workflow
+(`.github/workflows/*.yml` triggered by `push` or `pull_request`: one linux job, its `run` steps in
+order, known `setup-*` actions mapped to the mounted runtimes or rustup/uv, everything that needs
+secrets skipped), then falls back to wider detection (a `package.json` test script, pytest, Cargo,
+Gradle/Maven, a Makefile `test` target, Deno). Both run like a command, so they need the proxy to
+install anything. When none of this applies the result is `error` with a note that starts with
+`no-tests:`.
+
 ## Isolation
 
-Tested code only ever runs inside one of these, and both mount the source read-only, have no
-network, no credentials and a fixed environment:
+Tested code only ever runs inside one of these, and both have no network of their own (command mode
+reaches only the proxy relay described above), no credentials and a fixed environment. Without a
+command the source is mounted read-only:
 
 1. **bubblewrap** when the host can create user, IPC, PID, network, UTS and cgroup namespaces.
 2. **Docker with `--network none`** otherwise, through `docker-shim.sh`: read-only root, source
    mounted read-only, `/tmp` as a size-limited tmpfs, all capabilities dropped, `no-new-privileges`,
-   Docker's default seccomp profile, 3 GiB memory (no swap), 2 CPUs, 256 processes. The image is an
-   empty local image created with `docker import`; nothing is pulled.
+   Docker's default seccomp profile, memory (no swap), CPUs and processes limited from the runner's
+   resources. The image is an empty local image created with `docker import`; nothing is pulled. In
+   command mode the Debian root is imported the same way and the container user stays the runner's
+   user (root only on rootless Docker), so `apt-get` works only there.
+
 
 Before the tests start, `sandbox.sh` runs a probe through the chosen backend that checks the
 sandbox sees only a loopback interface, cannot connect out and cannot write to the source mount.
@@ -73,9 +112,9 @@ or a Docker daemon the runner user can use (unix socket). Linux x86-64 only.
 
 ## Time budget
 
-The job is limited to 5 minutes. After provisioning and the source download, the test timeout is
+The job is limited to 61 minutes (a 3570 s budget inside it). After provisioning and the source download, the test timeout is
 `min(timeout_sec, remaining budget)`, so a result is always reported before the job is cut off.
-Use a `timeout_sec` of about 180 or less if you need the full value to apply.
+Provisioning takes a minute or two, so a `timeout_sec` near 3600 is clipped by that much.
 
 ## Build (maintainers)
 
