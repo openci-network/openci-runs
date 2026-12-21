@@ -1163,7 +1163,18 @@ openci_load() {
 }
 sudo() { while [ $# -gt 0 ]; do case "$1" in -E|-n|-H|-S) shift ;; *) break ;; esac; done; "$@"; }
 sysctl() { case " $* " in *" -w "*|*=*) echo "[openci] note: sysctl $* ignored (the sandbox cannot change the host kernel)"; return 0 ;; esac; command sysctl "$@"; }
-export -f sudo sysctl
+# Tools preinstalled on GitHub's Ubuntu runners are installed the first time a step calls one.
+command_not_found_handle() {
+  case "$1" in
+    rustup|cargo|rustc|rustfmt|cargo-clippy|clippy-driver) echo "[openci] installing rustup (preinstalled on GitHub runners)" >&2; { ${rustupInstall()}; } >&2 && exec "$@" ;;
+    unzip|zip|jq|make|gcc|cc|g++|pkg-config|xz|zstd|file|rsync|wget|curl|git) openci_need "$1" "$(case "$1" in cc) echo gcc ;; xz) echo xz-utils ;; *) echo "$1" ;; esac)" >&2 && exec "$@" ;;
+    7z) openci_need 7z p7zip-full >&2 && exec "$@" ;;
+  esac
+  echo "bash: $1: command not found" >&2
+  return 127
+}
+export -f sudo sysctl command_not_found_handle openci_need openci_note
+export PATH="$HOME/.cargo/bin:$PATH"
 export RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_NAME=openci RUNNER_TEMP=${RUNNER_TEMP} GITHUB_WORKSPACE=${WORKSPACE} GITHUB_EVENT_NAME=push
 mkdir -p "$RUNNER_TEMP"
 export GITHUB_ENV="$RUNNER_TEMP/github_env" GITHUB_PATH="$RUNNER_TEMP/github_path" GITHUB_OUTPUT="$RUNNER_TEMP/github_output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/github_step_summary"
