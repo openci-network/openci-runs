@@ -625,19 +625,51 @@ class Parser {
     return resolvePlain(out);
   }
   parseQuoted(text, idx) {
-    let buffer = text;
+    const quote = text[0];
+    const parts = [];
+    let chunk = text;
+    let pos = 1;
+    let escapedNewline = false;
     for (;; ) {
-      const end = quotedEnd(buffer, 0);
+      let end = -1;
+      let i = pos;
+      if (escapedNewline) {
+        escapedNewline = false;
+        i = 1;
+      }
+      for (;i < chunk.length; ) {
+        const ch = chunk[i];
+        if (quote === "'" && ch === "'") {
+          if (chunk[i + 1] === "'")
+            i += 2;
+          else {
+            end = i + 1;
+            break;
+          }
+        } else if (quote === '"' && ch === "\\") {
+          if (i + 1 >= chunk.length) {
+            escapedNewline = true;
+            break;
+          }
+          i += 2;
+        } else if (quote === '"' && ch === '"') {
+          end = i + 1;
+          break;
+        } else
+          i++;
+      }
       if (end >= 0) {
-        const tail = buffer.slice(end).trim();
+        const tail = chunk.slice(end).trim();
         if (tail !== "" && !tail.startsWith("#"))
           this.fail("unexpected text after a quoted scalar", idx);
-        return decodeQuoted(buffer.slice(0, end));
+        return decodeQuoted(parts.join("") + chunk.slice(0, end));
       }
+      parts.push(chunk);
       if (this.i >= this.lines.length)
         this.fail("unterminated quoted scalar", idx);
-      buffer += `
+      chunk = `
 ${this.lines[this.i++]}`;
+      pos = 0;
     }
   }
   parseBlockScalar(header, parentIndent, idx) {
@@ -685,18 +717,21 @@ ${`
 ` : "";
   }
   parseFlowValue(text) {
-    let buffer = text;
+    const scanner = new FlowEndScanner;
+    const parts = [];
+    let chunk = text;
     for (;; ) {
-      const end = flowEnd(buffer);
+      const end = scanner.scan(chunk);
       if (end >= 0) {
-        const tail = buffer.slice(end).trim();
+        const tail = chunk.slice(end).trim();
         if (tail !== "" && !tail.startsWith("#"))
           this.fail("unexpected text after a flow collection");
-        return new FlowParser(buffer.slice(0, end), this.i).parse();
+        return new FlowParser(parts.join("") + chunk.slice(0, end), this.i).parse();
       }
+      parts.push(chunk);
       if (this.i >= this.lines.length)
         this.fail("unterminated flow collection");
-      buffer += `
+      chunk = `
 ${this.lines[this.i++]}`;
     }
   }
@@ -727,32 +762,89 @@ function foldBlock(lines) {
   }
   return out;
 }
-function flowEnd(text) {
-  let depth = 0;
-  for (let i = 0;i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '"' || ch === "'") {
-      const end = quotedEnd(text, i);
-      if (end < 0)
-        return -1;
-      i = end - 1;
-    } else if (ch === "$" && text.startsWith("${{", i)) {
-      const end = expressionEnd(text, i);
-      if (end < 0)
-        return -1;
-      i = end + 1;
-    } else if (ch === "#" && i > 0 && /\s/.test(text[i - 1])) {
-      const newline = text.indexOf(`
+
+class FlowEndScanner {
+  state = "normal";
+  depth = 0;
+  escapedNewline = false;
+  scan(chunk) {
+    let i = 0;
+    if (this.escapedNewline) {
+      this.escapedNewline = false;
+      i = 1;
+    }
+    while (i < chunk.length) {
+      const ch = chunk[i];
+      switch (this.state) {
+        case "normal":
+          if (ch === "'") {
+            this.state = "single";
+            i++;
+          } else if (ch === '"') {
+            this.state = "double";
+            i++;
+          } else if (ch === "$" && chunk.startsWith("${{", i)) {
+            this.state = "expression";
+            i += 3;
+          } else if (ch === "#" && i > 0 && /\s/.test(chunk[i - 1])) {
+            this.state = "comment";
+            i++;
+          } else if (ch === "[" || ch === "{") {
+            this.depth++;
+            i++;
+          } else if (ch === "]" || ch === "}") {
+            if (--this.depth === 0)
+              return i + 1;
+            i++;
+          } else
+            i++;
+          break;
+        case "single":
+          if (ch === "'") {
+            if (chunk[i + 1] === "'")
+              i += 2;
+            else {
+              this.state = "normal";
+              i++;
+            }
+          } else
+            i++;
+          break;
+        case "double":
+          if (ch === "\\") {
+            if (i + 1 >= chunk.length) {
+              this.escapedNewline = true;
+              i = chunk.length;
+            } else
+              i += 2;
+          } else if (ch === '"') {
+            this.state = "normal";
+            i++;
+          } else
+            i++;
+          break;
+        case "expression":
+          if (ch === "}" && chunk[i + 1] === "}") {
+            this.state = "normal";
+            i += 2;
+          } else
+            i++;
+          break;
+        case "comment": {
+          const newline = chunk.indexOf(`
 `, i);
-      if (newline < 0)
-        return -1;
-      i = newline;
-    } else if (ch === "[" || ch === "{")
-      depth++;
-    else if ((ch === "]" || ch === "}") && --depth === 0)
-      return i + 1;
+          if (newline < 0)
+            i = chunk.length;
+          else {
+            this.state = "normal";
+            i = newline + 1;
+          }
+          break;
+        }
+      }
+    }
+    return -1;
   }
-  return -1;
 }
 
 class FlowParser {
@@ -1027,7 +1119,11 @@ function lookupFor(state) {
       case "inputs":
         return state.inputs ? state.inputs[rest[0]] ?? null : UNKNOWN;
       case "steps":
-        return rest[1] === "outcome" || rest[1] === "conclusion" ? state.steps[rest[0]] ?? UNKNOWN : UNKNOWN;
+        if (rest[1] === "outcome" || rest[1] === "conclusion")
+          return state.steps[rest[0]] ?? UNKNOWN;
+        if (rest[1] === "outputs" && rest[2] === "cache-hit" && state.steps[rest[0]] !== undefined)
+          return "false";
+        return UNKNOWN;
       case "runner":
         return { os: "Linux", arch: "X64", temp: RUNNER_TEMP, name: "openci" }[rest[0]] ?? UNKNOWN;
       case "github":
