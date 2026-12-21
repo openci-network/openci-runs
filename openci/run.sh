@@ -53,6 +53,14 @@ validate_inputs
 for tool in curl tar sha256sum sha512sum base64 ldd timeout; do
   command -v "$tool" >/dev/null || die "required tool missing: $tool"
 done
+# Some runner images ship Docker but no bubblewrap. Docker's default seccomp refuses nested user namespaces, so a
+# repository's own sandbox tests fail there: install bubblewrap first when the runner can (root or passwordless sudo).
+if ! command -v bwrap >/dev/null && command -v apt-get >/dev/null; then
+  if [[ $(id -u) == 0 ]]; then as_root=(); elif sudo -n true 2>/dev/null; then as_root=(sudo -n); else as_root=(false); fi
+  timeout 180 "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null 2>&1 ||
+    { timeout 120 "${as_root[@]}" apt-get update -qq >/dev/null 2>&1 &&
+      timeout 180 "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null 2>&1; } || true
+fi
 if ! command -v bwrap >/dev/null && ! command -v docker >/dev/null; then
   die "no network-isolated sandbox available (need bwrap or docker)"
 fi
