@@ -1296,7 +1296,8 @@ command_not_found_handle() {
 }
 export -f sudo sysctl apt-get openci_ripgrep14 command_not_found_handle openci_need openci_note
 # The mounted Node is read-only; npm install -g goes to the writable /usr/local like on GitHub runners.
-export PATH="$HOME/.cargo/bin:$PATH" NPM_CONFIG_PREFIX=/usr/local
+# The job is uid 0 of a single-id namespace, so tar cannot chown extracted files to their archived owner (EINVAL): keep them ours.
+export PATH="$HOME/.cargo/bin:$PATH" NPM_CONFIG_PREFIX=/usr/local TAR_OPTIONS=--no-same-owner
 export RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_NAME=openci RUNNER_TEMP=${RUNNER_TEMP} GITHUB_WORKSPACE=${WORKSPACE} GITHUB_EVENT_NAME=push
 mkdir -p "$RUNNER_TEMP"
 export GITHUB_ENV="$RUNNER_TEMP/github_env" GITHUB_PATH="$RUNNER_TEMP/github_path" GITHUB_OUTPUT="$RUNNER_TEMP/github_output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/github_step_summary"
