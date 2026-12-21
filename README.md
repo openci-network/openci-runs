@@ -43,9 +43,10 @@ sandbox available). The workflow succeeds only for `passed`; the other two statu
    `batch.js` with an empty environment.
 3. `batch.js` is the OpenCI runner's `batch.ts` bundled for Bun. It downloads the commit archive
    unauthenticated from `codeload.github.com` (no redirects, size and entry limits, no links or
-   path escapes), applies a static policy scan, picks one project type and runs one fixed command in
-   the sandbox. Without a command there is no shell, no workflow of the tested repository and no
-   dependency install.
+   path escapes), applies a static policy scan, and runs the selected command in the sandbox. Without
+   a caller or `.openci.yml` command it first tries the pinned Go, Node and Python templates and,
+   when those do not match, derives a script from the repository workflow or wider detection (both
+   run in command mode, described below).
 
 | Detected | Command inside the sandbox |
 | --- | --- |
@@ -90,12 +91,14 @@ install anything. When none of this applies the result is `error` with a note th
 ## Isolation
 
 Tested code only ever runs inside one of these, and both have no network of their own (command mode
-reaches only the proxy relay described above), no credentials and a fixed environment. Without a
-command the source is mounted read-only:
+reaches only the proxy relay described above), no credentials and a fixed environment. The pinned
+templates mount the source read-only; command mode (commands and workflow-derived or widened-
+detection scripts) uses a per-job writable copy:
 
 1. **bubblewrap** when the host can create user, IPC, PID, network, UTS and cgroup namespaces.
-2. **Docker with `--network none`** otherwise, through `docker-shim.sh`: read-only root, source
-   mounted read-only, `/tmp` as a size-limited tmpfs, all capabilities dropped, `no-new-privileges`,
+2. **Docker with `--network none`** otherwise, through `docker-shim.sh`: in the pinned templates a
+   read-only root and source mount, `/tmp` as a size-limited tmpfs, all capabilities dropped,
+   `no-new-privileges`,
    Docker's default seccomp profile, memory (no swap), CPUs and processes limited from the runner's
    resources. The image is an empty local image created with `docker import`; nothing is pulled. In
    command mode the Debian root is imported the same way and the container user stays the runner's

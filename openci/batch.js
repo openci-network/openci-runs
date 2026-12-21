@@ -1001,6 +1001,10 @@ var asObj = (value) => value !== null && value !== undefined && typeof value ===
 var asText = (value) => typeof value === "string" ? value : typeof value === "boolean" ? String(value) : null;
 var oneLine = (text) => text.replace(/\s+/g, " ").trim().slice(0, NAME_LIMIT);
 var isMacOrWindows = (text) => /macos|windows/i.test(text);
+var workspaceDir = (text) => {
+  const resolved = posix.resolve(WORKSPACE, text);
+  return resolved === WORKSPACE || resolved.startsWith(`${WORKSPACE}/`) ? resolved : null;
+};
 function triggers(on) {
   if (typeof on === "string")
     return new Set([on]);
@@ -1012,14 +1016,18 @@ function matrixLists(job) {
   const matrix = asObj(asObj(job.strategy)?.matrix) ?? {};
   return Object.fromEntries(Object.entries(matrix).filter(([key, values]) => key !== "include" && key !== "exclude" && Array.isArray(values) && values.length > 0));
 }
-function firstMatrix(job) {
-  const picked = {};
-  for (const [key, values] of Object.entries(matrixLists(job)))
-    picked[key] = values.find((value) => typeof value !== "string" || !isMacOrWindows(value)) ?? values[0];
+function matrixCandidates(job) {
+  const lists = matrixLists(job);
   const include = asObj(asObj(job.strategy)?.matrix)?.include;
   for (const [key, value] of Object.entries(asObj(Array.isArray(include) ? include[0] : null) ?? {}))
-    if (!(key in picked))
-      picked[key] = value;
+    if (!(key in lists))
+      lists[key] = [value];
+  return lists;
+}
+function firstMatrix(job) {
+  const picked = {};
+  for (const [key, values] of Object.entries(matrixCandidates(job)))
+    picked[key] = values.find((value) => typeof value !== "string" || !isMacOrWindows(value)) ?? values[0];
   return picked;
 }
 function runnerLabels(runsOn) {
@@ -1087,7 +1095,7 @@ function collectCandidates(sources) {
       continue;
     for (const [id, value] of Object.entries(jobs)) {
       const job = asObj(value);
-      if (!job || ineligible(job, matrixLists(job)) !== null)
+      if (!job || ineligible(job, matrixCandidates(job)) !== null)
         continue;
       out.push({ file: source.path, id, job, workflow, rank: rankJob(source.path, id, job, order++) });
     }
@@ -1223,8 +1231,10 @@ function compileStep(step, n, state, defaults) {
     return skip(`unsupported shell ${oneLine(shell)}`);
   const stepEnv = resolveEnv(step.env, state, []);
   const dirText = asText(step["working-directory"]) ?? defaults.dir;
-  const dir = dirText === null ? null : interpolate(dirText, lookup);
-  const body = [...exportLines(stepEnv), ...dir ? [`cd ${sq(posix.resolve(WORKSPACE, dir))}`] : [], interpolate(run, lookup)].join(`
+  const dir = dirText === null ? null : workspaceDir(interpolate(dirText, lookup));
+  if (dirText !== null && dir === null)
+    return skip("working-directory is outside the workspace");
+  const body = [...exportLines(stepEnv), ...dir ? [`cd ${sq(dir)}`] : [], interpolate(run, lookup)].join(`
 `);
   let delimiter = `OPENCI_STEP_${n}`;
   while (body.split(`
@@ -1317,7 +1327,7 @@ function deriveJob(candidate, ctx) {
   state.env = resolveEnv(workflow.env, state, notes);
   state.env = { ...state.env, ...resolveEnv(job.env, state, notes) };
   const jobGuard = asText(job.if);
-  if (jobGuard !== null && condition(jobGuard, lookupFor(state)) === false)
+  if (jobGuard !== null && !condition(jobGuard, lookupFor(state)))
     return null;
   const defaultsOf = (owner) => asObj(asObj(owner.defaults)?.run) ?? {};
   const merged = { ...defaultsOf(workflow), ...defaultsOf(job) };
@@ -2681,9 +2691,9 @@ function parseBatchArgs(argv, maxTimeoutSec) {
 function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
   return jobBudgetSec > 0 ? Math.min(requestedSec, Math.floor(jobBudgetSec - elapsedSec)) : requestedSec;
 }
+var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (auto-detection needs go.mod, package.json/Python tests, a Makefile test target, or a repo workflow)";
 var GO_OFFLINE = /module lookup disabled by GOPROXY=off|missing go\.sum entry for module/;
 var NEEDS_DOWNLOADS = "no supported test layout: dependencies must be downloaded, which the offline template does not do yet";
-var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (no known test layout or CI workflow with run steps was found)";
 function removeJobDir(dir) {
   try {
     rmSync2(dir, { recursive: true, force: true });
