@@ -2457,7 +2457,7 @@ function toJobResult(result, timeoutSec, memoryBytes) {
 
 // runner/src/direct-net.ts
 import { lookup } from "dns/promises";
-import { isIP, connect, createServer as createServer2 } from "net";
+import { isIP, isIPv4, isIPv6, connect, createServer as createServer2 } from "net";
 var DENY_PORTS = new Set([25, 465, 587, 2525, 3333, 3334, 3335, 4444, 5555, 7777, 8888, 9999, 14433, 14444, 45560, 45700]);
 var DENY_DOMAINS = [
   "nanopool.org",
@@ -2481,21 +2481,114 @@ var DENY_DOMAINS = [
   "zpool.ca",
   "mining-dutch.nl"
 ];
-var MAX_CONNECTIONS2 = 256;
+var DEFAULT_MAX_CONNECTIONS = 32;
+var DEFAULT_MAX_BYTES = 8 * 1024 ** 3;
+var DEFAULT_IDLE_MS = 60000;
+var DEFAULT_CONNECT_TIMEOUT_MS = 30000;
+var GRACEFUL_END_MS = 5000;
 var MAX_HEAD_BYTES = 16 * 1024;
-function v4(ip) {
+function v4Bytes(ip) {
   return ip.split(".").map(Number);
 }
-function blockedAddress(ip) {
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  if (mapped)
-    return blockedAddress(mapped[1]);
-  if (isIP(ip) === 4) {
-    const [a = 0, b = 0] = v4(ip);
-    return a === 0 || a === 10 || a === 127 || a >= 224 || a === 100 && b >= 64 && b <= 127 || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168;
+function inV4(b, base, bits) {
+  const target = v4Bytes(base);
+  let left = bits;
+  for (let i = 0;i < 4 && left > 0; i++, left -= 8) {
+    const mask = left >= 8 ? 255 : 255 << 8 - left & 255;
+    if (((b[i] ?? 0) & mask) !== ((target[i] ?? 0) & mask))
+      return false;
   }
-  const lower = ip.toLowerCase();
-  return lower === "::" || lower === "::1" || /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower) || lower.startsWith("ff");
+  return true;
+}
+var V4_BLOCKED = [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4]
+];
+function v6Bytes(raw) {
+  let text = raw.split("%")[0];
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (dotted) {
+    if (!isIPv4(dotted[1]))
+      return null;
+    const [a, b, c, d] = v4Bytes(dotted[1]);
+    text = text.slice(0, dotted.index) + (a << 8 | b).toString(16) + ":" + (c << 8 | d).toString(16);
+  }
+  const halves = text.split("::");
+  if (halves.length > 2)
+    return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = 8 - head.length - tail.length;
+  if (halves.length === 2 ? fill < 1 : fill !== 0)
+    return null;
+  const groups = [...head, ...Array(halves.length === 2 ? fill : 0).fill("0"), ...tail];
+  const out = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g))
+      return null;
+    const n = parseInt(g, 16);
+    out.push(n >> 8, n & 255);
+  }
+  return out.length === 16 ? out : null;
+}
+function inV6(b, prefix, bits) {
+  for (let i = 0;i * 8 < bits; i++) {
+    const left = bits - i * 8;
+    const mask = left >= 8 ? 255 : 255 << 8 - left & 255;
+    if (((b[i] ?? 0) & mask) !== ((prefix[i] ?? 0) & mask))
+      return false;
+  }
+  return true;
+}
+var g = (...groups) => groups.flatMap((n) => [n >> 8, n & 255]);
+var V6_BLOCKED = [
+  [g(0), 8],
+  [g(100, 65435), 32],
+  [g(256), 64],
+  [g(256, 0, 0, 1), 64],
+  [g(24320), 16],
+  [g(8193), 23],
+  [g(8193, 3512), 32],
+  [g(8194), 16],
+  [g(16383), 20],
+  [g(64512), 7],
+  [g(65152), 10],
+  [g(65216), 10],
+  [g(65280), 8]
+];
+function blockedV4(b) {
+  return V4_BLOCKED.some(([base, bits]) => inV4(b, base, bits));
+}
+function blockedAddress(ip) {
+  if (isIPv4(ip))
+    return blockedV4(v4Bytes(ip));
+  if (isIPv6(ip)) {
+    const b = v6Bytes(ip);
+    if (!b)
+      return true;
+    const tail = b.slice(12);
+    const mapped = b.slice(0, 10).every((n) => n === 0) && b[10] === 255 && b[11] === 255;
+    const compatible = b.slice(0, 12).every((n) => n === 0);
+    if (mapped)
+      return blockedV4(tail);
+    if (compatible)
+      return tail.every((n) => n === 0) || tail.join(".") === "0.0.0.1" || blockedV4(tail);
+    return V6_BLOCKED.some(([prefix, bits]) => inV6(b, prefix, bits));
+  }
+  return false;
 }
 function deniedTarget(host, port) {
   const name = host.toLowerCase().replace(/\.$/, "");
@@ -2513,47 +2606,151 @@ function parseHostPort(text, defaultPort) {
   const m = /^\[([0-9a-fA-F:.]+)\](?::(\d+))?$/.exec(text) ?? /^([^:\s/]+)(?::(\d+))?$/.exec(text);
   return m ? { host: m[1], port: m[2] ? Number(m[2]) : defaultPort } : null;
 }
-async function open(host, port) {
-  const why = deniedTarget(host, port);
-  if (why)
-    return why;
-  let address;
-  try {
-    address = isIP(host) ? host : (await lookup(host)).address;
-  } catch {
-    return "name does not resolve";
-  }
-  if (blockedAddress(address))
-    return "private or metadata address";
-  return await new Promise((resolve) => {
-    const socket = connect({ host: address, port });
-    socket.once("connect", () => resolve(socket));
-    socket.once("error", () => resolve("connection failed"));
-  });
-}
-async function startDirectNet(socketPath) {
+async function startDirectNet(socketPath, options = {}) {
+  const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const resolveHost = options.resolve ?? (async (host) => (await lookup(host)).address);
+  const isBlocked = options.isBlocked ?? blockedAddress;
   const live = new Set;
+  let active = 0;
+  let totalBytes = 0;
+  const open = async (host, port) => {
+    const why = deniedTarget(host, port);
+    if (why)
+      return why;
+    let address;
+    try {
+      address = isIP(host) ? host : await resolveHost(host);
+    } catch {
+      return "name does not resolve";
+    }
+    if (isBlocked(address))
+      return "private or metadata address";
+    return await new Promise((resolve) => {
+      const socket = connect({ host: address, port });
+      live.add(socket);
+      let settled = false;
+      let timer;
+      const settle = (result, destroySocket) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        if (destroySocket) {
+          live.delete(socket);
+          socket.destroy();
+        }
+        resolve(result);
+      };
+      timer = setTimeout(() => settle("connection failed", true), connectTimeoutMs);
+      timer.unref?.();
+      socket.once("connect", () => settle(socket, false));
+      socket.once("error", () => settle("connection failed", true));
+      socket.once("close", () => {
+        if (!settled)
+          settle("connection failed", true);
+        else if (socket.destroyed)
+          live.delete(socket);
+      });
+    });
+  };
   const server = createServer2((client) => {
-    live.add(client);
-    let head = Buffer.alloc(0);
-    let upstream = null;
-    const close = () => {
+    if (active >= maxConnections) {
+      client.on("error", () => {});
       client.destroy();
-      upstream?.destroy();
+      return;
+    }
+    active++;
+    live.add(client);
+    let closed = false;
+    let refused = false;
+    let clientPaused = false;
+    let upstream = null;
+    let head = Buffer.alloc(0);
+    let idleTimer = null;
+    let graceTimer = null;
+    const finish = () => {
+      if (closed)
+        return;
+      closed = true;
+      if (idleTimer)
+        clearTimeout(idleTimer);
+      if (graceTimer)
+        clearTimeout(graceTimer);
+      idleTimer = null;
+      graceTimer = null;
       live.delete(client);
-      if (upstream)
+      if (upstream) {
         live.delete(upstream);
+        upstream.destroy();
+        upstream = null;
+      }
+      client.destroy();
+      active--;
+    };
+    const touch = () => {
+      if (closed)
+        return;
+      if (idleTimer)
+        clearTimeout(idleTimer);
+      idleTimer = setTimeout(finish, idleMs);
+      idleTimer.unref?.();
     };
     const refuse = (why) => {
+      if (closed || refused)
+        return;
+      refused = true;
       client.end(`HTTP/1.1 403 Forbidden\r
 Content-Type: text/plain\r
 Connection: close\r
 \r
 OpenCI runner: ${why}
 `);
+      client.resume();
+      graceTimer = setTimeout(finish, GRACEFUL_END_MS);
+      graceTimer.unref?.();
     };
-    client.on("error", close).on("close", close);
+    const account = (n) => {
+      totalBytes += n;
+      if (totalBytes > maxBytes) {
+        finish();
+        return false;
+      }
+      return true;
+    };
+    const onClientTunnelData = (chunk) => {
+      if (closed || refused || client.destroyed || !upstream)
+        return;
+      touch();
+      if (!account(chunk.length))
+        return;
+      if (!upstream.write(chunk)) {
+        clientPaused = true;
+        client.pause();
+      }
+    };
+    const onUpstreamData = (chunk) => {
+      if (closed || client.destroyed)
+        return;
+      touch();
+      if (!account(chunk.length))
+        return;
+      if (!client.write(chunk))
+        upstream?.pause();
+    };
+    client.on("error", finish).on("close", finish);
+    if (totalBytes >= maxBytes) {
+      refuse("byte limit exceeded");
+      return;
+    }
+    touch();
     const onData = (chunk) => {
+      if (closed || refused || client.destroyed)
+        return;
+      touch();
       head = Buffer.concat([head, chunk]);
       const end = head.indexOf(`\r
 \r
@@ -2564,27 +2761,26 @@ OpenCI runner: ${why}
         return;
       }
       client.off("data", onData);
+      clientPaused = true;
       client.pause();
       const lines = head.subarray(0, end).toString("latin1").split(`\r
 `);
       const [method = "", target = "", version = "HTTP/1.1"] = (lines[0] ?? "").split(" ");
       const rest = head.subarray(end + 4);
       (async () => {
+        let s;
+        let initial = null;
         if (method === "CONNECT") {
           const hp = parseHostPort(target, 443);
           if (!hp)
             return refuse("bad CONNECT target");
-          const s = await open(hp.host, hp.port);
-          if (typeof s === "string")
-            return refuse(s);
-          upstream = s;
-          live.add(s);
-          s.on("error", close).on("close", close);
-          client.write(`HTTP/1.1 200 Connection established\r
-\r
-`);
-          if (rest.length)
-            s.write(rest);
+          const opened = await open(hp.host, hp.port);
+          if (typeof opened === "string") {
+            if (!closed && !refused)
+              refuse(opened);
+            return;
+          }
+          s = opened;
         } else {
           let url;
           try {
@@ -2594,28 +2790,69 @@ OpenCI runner: ${why}
           }
           if (url.protocol !== "http:")
             return refuse("only http:// URLs without CONNECT");
-          const s = await open(url.hostname.replace(/^\[|\]$/g, ""), Number(url.port || 80));
-          if (typeof s === "string")
-            return refuse(s);
-          upstream = s;
-          live.add(s);
-          s.on("error", close).on("close", close);
+          const opened = await open(url.hostname.replace(/^\[|\]$/g, ""), Number(url.port || 80));
+          if (typeof opened === "string") {
+            if (!closed && !refused)
+              refuse(opened);
+            return;
+          }
+          s = opened;
           const headers = lines.slice(1).filter((l) => !/^(proxy-[a-z-]+|connection|keep-alive):/i.test(l));
-          s.write(Buffer.concat([Buffer.from(`${method} ${url.pathname}${url.search} ${version}\r
+          initial = Buffer.concat([
+            Buffer.from(`${method} ${url.pathname}${url.search} ${version}\r
 ${headers.join(`\r
 `)}\r
 Connection: close\r
 \r
-`, "latin1"), rest]));
+`, "latin1"),
+            rest
+          ]);
         }
-        client.pipe(upstream);
-        upstream.pipe(client);
-        client.resume();
+        if (closed || refused || client.destroyed || s.destroyed) {
+          live.delete(s);
+          s.destroy();
+          return;
+        }
+        upstream = s;
+        s.on("error", finish).on("close", finish);
+        s.on("data", onUpstreamData);
+        s.on("drain", () => {
+          if (!closed && clientPaused) {
+            clientPaused = false;
+            client.resume();
+          }
+        });
+        client.on("drain", () => {
+          if (!closed)
+            upstream?.resume();
+        });
+        client.on("data", onClientTunnelData);
+        let blocked = false;
+        if (method === "CONNECT") {
+          client.write(`HTTP/1.1 200 Connection established\r
+\r
+`);
+          if (rest.length > 0) {
+            touch();
+            if (!account(rest.length))
+              return;
+            blocked = !s.write(rest);
+          }
+        } else if (initial) {
+          touch();
+          if (!account(initial.length))
+            return;
+          blocked = !s.write(initial);
+        }
+        if (!blocked && !closed) {
+          clientPaused = false;
+          client.resume();
+        }
       })();
     };
     client.on("data", onData);
   });
-  server.maxConnections = MAX_CONNECTIONS2;
+  server.maxConnections = maxConnections;
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(socketPath, resolve);
@@ -2623,7 +2860,7 @@ Connection: close\r
   return {
     stop: () => new Promise((resolve) => {
       server.close(() => resolve());
-      for (const socket of live)
+      for (const socket of [...live])
         socket.destroy();
     })
   };
@@ -2776,8 +3013,8 @@ async function runBatchJob(cfg, req, signal) {
     if (command === null && cfg.proxy && result.log.endsWith(`${NEEDS_DOWNLOADS}
 `)) {
       const fallback = derive() ?? "go test ./...";
-      const left = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, (performance.now() - started) / 1000) - Math.ceil((performance.now() - started) / 1000 - elapsedSec);
-      if (fallback !== null && left >= 1)
+      const left = testTimeoutSec(req.timeoutSec, cfg.jobBudgetSec, (performance.now() - started) / 1000);
+      if (left >= 1)
         return noted(outOfMemory(await runCommandJob(cfg, { jobDir: dir, srcDir, command: fallback, timeoutSec: left, signal })));
     }
     return noted(outOfMemory(result));
