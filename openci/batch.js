@@ -901,6 +901,7 @@ var MAX_WORKFLOW_FILES = 32;
 var WORKSPACE = "/work";
 var RUNNER_TEMP = "/root/runner-temp";
 var WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
+var ACTION_PATH = /^(?:[^/]+\/)*action\.ya?ml$/i;
 var TRIGGERS = ["push", "pull_request"];
 var ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var NAME_LIMIT = 120;
@@ -1023,6 +1024,8 @@ function lookupFor(state) {
         return walk(state.matrix, rest);
       case "env":
         return state.env[rest[0]] ?? null;
+      case "inputs":
+        return state.inputs ? state.inputs[rest[0]] ?? null : UNKNOWN;
       case "steps":
         return rest[1] === "outcome" || rest[1] === "conclusion" ? state.steps[rest[0]] ?? UNKNOWN : UNKNOWN;
       case "runner":
@@ -1110,6 +1113,8 @@ function compileStep(step, n, state, defaults) {
     const inputs = {};
     for (const [key, value] of Object.entries(asObj(step.with) ?? {}))
       inputs[key] = interpolate(asText(value) ?? "", lookup);
+    if (uses.startsWith("./"))
+      return compileLocalAction(uses, inputs, n, name, state, header, skip);
     const mapped = mapAction(interpolate(uses, lookup), inputs, state.ctx);
     if (mapped.outcome === "skipped")
       return skip(mapped.detail);
@@ -1157,11 +1162,45 @@ openci_load() {
   fi
 }
 sudo() { while [ $# -gt 0 ]; do case "$1" in -E|-n|-H|-S) shift ;; *) break ;; esac; done; "$@"; }
-export -f sudo
+sysctl() { case " $* " in *" -w "*|*=*) echo "[openci] note: sysctl $* ignored (the sandbox cannot change the host kernel)"; return 0 ;; esac; command sysctl "$@"; }
+export -f sudo sysctl
 export RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_NAME=openci RUNNER_TEMP=${RUNNER_TEMP} GITHUB_WORKSPACE=${WORKSPACE} GITHUB_EVENT_NAME=push
 mkdir -p "$RUNNER_TEMP"
 export GITHUB_ENV="$RUNNER_TEMP/github_env" GITHUB_PATH="$RUNNER_TEMP/github_path" GITHUB_OUTPUT="$RUNNER_TEMP/github_output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/github_step_summary"
 : >"$GITHUB_ENV"; : >"$GITHUB_PATH"; : >"$GITHUB_OUTPUT"; : >"$GITHUB_STEP_SUMMARY"`;
+var MAX_ACTION_DEPTH = 3;
+function compileLocalAction(uses, given, n, name, state, header, skip) {
+  const dir = posix.normalize(uses.slice(2)).replace(/\/+$/, "");
+  const text = state.ctx.actions?.[dir];
+  if (text === undefined || dir.startsWith(".."))
+    return skip(`local action ${oneLine(uses)} has no action.yml`);
+  if ((state.depth ?? 0) >= MAX_ACTION_DEPTH)
+    return skip("local actions nested too deeply");
+  const action = asObj(parseYaml(text));
+  const runs = asObj(action?.runs);
+  if (asText(runs?.using) !== "composite" || !Array.isArray(runs?.steps))
+    return skip(`local action ${oneLine(uses)} is not a composite action`);
+  const inputs = {};
+  for (const [key, spec] of Object.entries(asObj(action?.inputs) ?? {})) {
+    const fallback = asText(asObj(spec)?.default);
+    if (fallback !== null)
+      inputs[key] = interpolate(fallback, lookupFor(state));
+  }
+  Object.assign(inputs, given);
+  const inner = { ...state, steps: {}, inputs, depth: (state.depth ?? 0) + 1 };
+  const lines = [header, `export GITHUB_ACTION_PATH=${sq(posix.join(WORKSPACE, dir))}`];
+  runs.steps.forEach((value, index) => {
+    const step = asObj(value);
+    if (!step)
+      return;
+    const compiled = compileStep(step, `${n}.${index + 1}`, inner, { shell: null, dir: null });
+    lines.push(...compiled.lines);
+    const stepId = asText(step.id);
+    if (stepId)
+      inner.steps[stepId] = compiled.report.outcome === "skipped" ? "skipped" : "success";
+  });
+  return { report: { name, outcome: "run", detail: `local composite action ${oneLine(dir)}` }, lines };
+}
 function deriveJob(candidate, ctx) {
   const { file, id, job, workflow } = candidate;
   const matrix = firstMatrix(job);
@@ -1227,7 +1266,13 @@ function deriveWorkflowCommand(srcDir, files, ctx) {
     if (text !== null)
       sources.push({ path, text });
   }
-  return deriveFromSources(sources, ctx);
+  const actions = {};
+  for (const { path } of files.filter(({ path }) => ACTION_PATH.test(path)).slice(0, MAX_WORKFLOW_FILES)) {
+    const text = readTreeText(srcDir, path, MAX_WORKFLOW_BYTES);
+    if (text !== null)
+      actions[posix.dirname(path)] = text;
+  }
+  return deriveFromSources(sources, { ...ctx, actions });
 }
 
 // runner/src/command.ts
