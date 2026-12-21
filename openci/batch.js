@@ -2257,10 +2257,14 @@ async function fetchArchive(cfg, ref, destDir) {
 
 // runner/src/job.ts
 var NOTE = "[openci-runner]";
+var MAX_NOTE_CHARS = 200;
 function withNote(status, log, note) {
+  const line = note.split(`
+`)[0];
+  const clipped = line.length > MAX_NOTE_CHARS ? `${line.slice(0, MAX_NOTE_CHARS - 1)}\u2026` : line;
   return { status, log: `${log}${log === "" || log.endsWith(`
 `) ? "" : `
-`}${NOTE} ${note}
+`}${NOTE} ${clipped}
 ` };
 }
 function toJobResult(result, timeoutSec, memoryBytes) {
@@ -2526,7 +2530,7 @@ function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
 }
 var GO_OFFLINE = /module lookup disabled by GOPROXY=off|missing go\.sum entry for module/;
 var NEEDS_DOWNLOADS = "no supported test layout: dependencies must be downloaded, which the offline template does not do yet";
-var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (auto-detection needs go.mod, package.json with a test script or test/*.js or *.test.js, Python test files, Cargo.toml, build.gradle or pom.xml, a Makefile test target, deno.json, or a push/pull_request workflow in .github/workflows with a linux job that has run steps)";
+var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (no known test layout or CI workflow with run steps was found)";
 function removeJobDir(dir) {
   try {
     rmSync2(dir, { recursive: true, force: true });
@@ -2553,6 +2557,8 @@ async function runProject(cfg, plan, root, job) {
 }
 async function runBatchJob(cfg, req, signal) {
   let jobDir;
+  let scanNote = "";
+  const noted = (r) => scanNote ? { ...r, log: scanNote + r.log } : r;
   const started = performance.now();
   try {
     const dir = jobDir = mkdtempSync2(join7(cfg.workDir, "job-"));
@@ -2560,9 +2566,8 @@ async function runBatchJob(cfg, req, signal) {
     await fetchArchive(cfg, req.ref, srcDir);
     const files = listTree(srcDir);
     const findings = scanTree(srcDir, files);
-    const scanNote = findings.length > 0 ? `[openci-runner] policy scan findings (recorded, not blocking): ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}
+    scanNote = findings.length > 0 ? `[openci-runner] policy scan findings (recorded, not blocking): ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}
 ` : "";
-    const noted = (r) => scanNote ? { ...r, log: scanNote + r.log } : r;
     const explicit = chooseCommand(srcDir, files, req.command);
     const detected = explicit === null ? detectProject(files) : null;
     const goOnline = detected?.ecosystem === "go" && cfg.proxy !== null && files.some(({ path }) => path === "go.sum");
@@ -2595,7 +2600,7 @@ async function runBatchJob(cfg, req, signal) {
     }
     return noted(result);
   } catch (e) {
-    return withNote("error", "", e.message);
+    return noted(withNote("error", "", e.message));
   } finally {
     if (jobDir)
       removeJobDir(jobDir);

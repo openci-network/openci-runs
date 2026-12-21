@@ -20,7 +20,7 @@ Trigger: `workflow_dispatch` only, with four required and two optional string in
 | `proxy_token` | optional: opaque token, `[A-Za-z0-9._-]`, at most 256 characters |
 
 The run is named `OpenCI <run_id> <repo>@<sha>`; the single job is named `OpenCI` and runs on
-`[self-hosted, fishbowl]` with a 61-minute limit.
+`[self-hosted, fishbowl]` with a 61-minute workflow limit.
 
 The result is exactly one log line:
 
@@ -112,9 +112,10 @@ or a Docker daemon the runner user can use (unix socket). Linux x86-64 only.
 
 ## Time budget
 
-The job is limited to 61 minutes (a 3570 s budget inside it). After provisioning and the source download, the test timeout is
-`min(timeout_sec, remaining budget)`, so a result is always reported before the job is cut off.
-Provisioning takes a minute or two, so a `timeout_sec` near 3600 is clipped by that much.
+The workflow is limited to 61 minutes (`timeout-minutes: 61`), and `run.sh` has a 3570-second
+budget measured from its own start after the Fetch step. After provisioning and the source
+download, the test timeout is `min(timeout_sec, remaining budget)`, so a result is always reported
+before the job is cut off. A `timeout_sec` of 3600 gives up to about 3555 seconds of test time.
 
 ## Build (maintainers)
 
