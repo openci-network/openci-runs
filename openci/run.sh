@@ -91,6 +91,8 @@ if ! bash "$OPENCI_DIR/provision.sh" "$RUNTIMES" >"$WORK/provision.log" 2>&1; th
 fi
 source "$OPENCI_DIR/sandbox.sh"
 select_sandbox "openci-empty:$job" "openci.job=$job" || die "no network-isolated sandbox could be started; refusing to run"
+# Runner-side facts for diagnosing nested sandboxes (job log only, not the customer report).
+echo "openci: sandbox=$SANDBOX_KIND host_userns=$(unshare -U true 2>/dev/null && echo ok || echo blocked) uid=$(id -u)"
 
 remaining=$((BUDGET_SEC - SECONDS))
 test_timeout=$((remaining - TEARDOWN_SEC))
