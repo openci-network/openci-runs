@@ -26,14 +26,37 @@ DEBIAN_SUM=sha256:4f533ded413922a274cb1da49863b31e97ccade8007d1238b7644a7534bc32
 dest=${1:?usage: provision.sh <dest>}
 mkdir -p "$dest/downloads"
 
+# Runs one child command of a fetch job so a termination signal can stop it and reap it.
+fetch_child=
+stop_fetch_child() {
+  if [[ -n ${fetch_child:-} ]]; then
+    kill -TERM "$fetch_child" 2>/dev/null || true
+    wait "$fetch_child" 2>/dev/null || true
+    fetch_child=
+  fi
+}
+on_fetch_signal() {
+  stop_fetch_child
+  exit 143
+}
+run_fetch_command() {
+  "$@" &
+  fetch_child=$!
+  local status=0
+  wait "$fetch_child" || status=$?
+  fetch_child=
+  return "$status"
+}
+
 # fetch_root <name> <url> <algo:hex> <strip>
 fetch_root() {
   local name=$1 url=$2 algo=${3%%:*} sum=${3#*:} strip=$4 file=$dest/downloads/$1.tgz
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 \
+  trap on_fetch_signal INT TERM HUP
+  run_fetch_command curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 \
     --retry 3 --connect-timeout 15 --max-time 150 --max-filesize 262144000 --output "$file" "$url"
   printf '%s  %s\n' "$sum" "$file" | "${algo}sum" --check --status
   mkdir -p "$dest/$name"
-  tar -xzf "$file" -C "$dest/$name" --strip-components="$strip" --no-same-owner
+  run_fetch_command tar -xzf "$file" -C "$dest/$name" --strip-components="$strip" --no-same-owner
   rm -f "$file"
 }
 
@@ -60,8 +83,36 @@ fetch_root python "$PYTHON_URL" "$PYTHON_SUM" 1 &
 pids+=($!)
 fetch_root debian "$DEBIAN_URL" "$DEBIAN_SUM" 0 &
 pids+=($!)
-for pid in "${pids[@]}"; do wait "$pid"; done
+
+remaining=("${pids[@]}")
+cleanup_fetches() {
+  local pid
+  for pid in "${remaining[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  for pid in "${remaining[@]}"; do wait "$pid" 2>/dev/null || true; done
+  remaining=()
+}
+trap cleanup_fetches EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# A failed fetch stops the jobs still running and waits for every job, so none keep downloading
+# after provisioning fails. The exit status is that of the first failed job as before.
+status=0
+for i in "${!pids[@]}"; do
+  rc=0
+  wait "${pids[$i]}" || rc=$?
+  if ((rc != 0)); then
+    if ((status == 0)); then status=$rc; fi
+    for pid in "${pids[@]:$((i + 1))}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  fi
+  remaining=("${pids[@]:$((i + 1))}")
+done
+((status == 0)) || exit "$status"
 
 add_host_libraries "$dest/node" node
 add_host_libraries "$dest/python" python3
+# The runtimes are mounted read-only, so this npm installs global packages into the job's writable /usr/local. This is npm's own
+# built-in config file: a user's .npmrc, npm_config_prefix or --prefix still wins, and another npm (nvm, setup-node) never reads it.
+mkdir -p "$dest/node/lib/node_modules/npm"
+echo 'prefix=/usr/local' >"$dest/node/lib/node_modules/npm/npmrc"
 rmdir "$dest/downloads"

@@ -15,23 +15,35 @@ Trigger: `workflow_dispatch` only, with four required and two optional string in
 | `repo` | `owner/name` of a **public** GitHub repository |
 | `sha` | full 40-character lowercase hex commit id |
 | `run_id` | UUID |
-| `timeout_sec` | integer `1..3600` |
+| `timeout_sec` | integer `1..10800` |
 | `command_b64` | optional: base64 of a shell command (at most 4096 bytes, at most 8192 base64 characters) |
-| `proxy_token` | optional: opaque token, `[A-Za-z0-9._-]`, at most 256 characters |
+| `proxy_token` | optional: opaque token, `[A-Za-z0-9._-]`, at most 256 characters; masked in the job log |
+| `runner_label` | optional: one more runner label, for jobs that need a bigger machine |
 
 The run is named `OpenCI <run_id> <repo>@<sha>`; the single job is named `OpenCI` and runs on
-`[self-hosted, fishbowl]` with a 61-minute workflow limit.
+`[self-hosted, fishbowl]` with a 181-minute workflow limit.
 
 The result is exactly one log line:
 
 ```
-OPENCI_REPORT:<base64 of UTF-8 JSON {"status":"passed|failed|error","log":"..."}>
+OPENCI_REPORT:<base64 of UTF-8 JSON {"status":"passed|failed|error","log":"..."[, "limit":"memory"]}>
 ```
 
 The whole line is at most 8000 bytes; a longer log keeps its beginning and, preferably, its end.
 `passed` means the tests passed. `failed` means tests, the build, the timeout or a resource limit
 failed. `error` means infrastructure or input problems (invalid input, source rejected, no
 sandbox available). The workflow succeeds only for `passed`; the other two statuses fail it.
+`limit` is present only when the runner itself observed the memory limit (the sandbox RSS
+watchdog) and is then `"memory"`; any other or missing value is omitted, so old runner lines keep
+the exact old report shape. An `error` report with `limit: "memory"` still means the runner ran
+the job, so its seconds are billed even though the status stays `error` (the screen and check stay
+gray "needs a bigger runner"). Nested-userns limits, setup/download failures and unstarted jobs
+carry no limit and are not billed.
+
+The job log also carries runner-side diagnostic lines that are not part of `OPENCI_REPORT` and
+never enter the customer report: `openci: bwrap=<already-present|installed|skipped|failed>` after
+the bubblewrap check/install, and `openci: sandbox=<bwrap|docker> host_userns=<ok|blocked> uid=<uid>`
+after the sandbox is chosen.
 
 ## What runs
 
@@ -46,15 +58,20 @@ sandbox available). The workflow succeeds only for `passed`; the other two statu
    path escapes), applies a static policy scan, and runs the selected command in the sandbox. Without
    a caller or `.openci.yml` command it first tries the pinned Go, Node and Python templates and,
    when those do not match, derives a script from the repository workflow or wider detection (both
-   run in command mode, described below).
+   run in command mode, described below). A Node layout found only under a nested `test/` directory
+   is new to detection and keeps that order: the derived script runs first and the pinned template
+   only when nothing was derived. With network access, a Go module with a `go.sum` and no
+   `vendor/modules.txt` skips the Go template: it runs the derived script, or `go test ./...`, in
+   command mode.
 
 | Detected | Command inside the sandbox |
 | --- | --- |
 | `go.mod` | `go test -count=1 ./...` (Go 1.27) |
-| `package.json` and `test/*.js` or `*.test.js` | `node --test --test-reporter=tap` (Node 24, built-in `node:test`) |
+| `package.json` and a Node test file (a `.js`/`.mjs`/`.cjs` file under any `test/` directory at any depth, or `*.test`, `*-test`, `*_test`, `test-*`, `test` with `.js`/`.mjs`/`.cjs`, outside `node_modules`) | `node --test --test-reporter=<TAP reporter wrapper counting empty files>` (Node 24, built-in `node:test`) |
 | `test*.py` under `src/` or `tests/` | `python3 -I` with `unittest` discovery (Python 3.13) |
 
-Node and Python need at least one passing test. Go follows `go test`.
+Node and Python need at least one passing test. Go follows `go test`. For Node, the TAP reporter wrapper
+counts the points Node adds for test files that ran no tests, and only those points are discounted.
 
 ### Command mode
 
@@ -70,8 +87,12 @@ Any other key is an `error`. The command runs as `/bin/bash -lc <command>` in th
 (or Docker) sandbox, but on a full Debian bookworm-slim root filesystem that is a fresh writable
 copy per job, so `apt-get`, `pip` or `cargo` can install into it. The pinned Go, Node, Python and
 Bun runtimes are mounted read-only at `/opt/*` and put on `PATH`; the source is writable at `/work`.
+Common build tools (git, Rust, Zig, clang, lld, cmake, gcc, make and others) are installed the first time
+something calls them. The first `git` call also turns `/work` into a repository at the tested commit, so
+`git submodule update --init` works.
 Exit code 0 is `passed`, anything else is `failed`; no passing-test count is checked. The job is
-uid 0 of its own single-id user namespace, with no capabilities and nothing mapped to host root.
+uid 0 of its own single-id user namespace, never mapped to host root, and its only capability is
+`CAP_SETFCAP` inside that namespace, which nested user namespaces need.
 
 The network namespace stays empty. The only way out is a unix socket to a relay on the runner that
 opens TLS to the OpenCI proxy (`OPENCI1 <token>` preamble, then an ordinary HTTP forward proxy), which
@@ -80,7 +101,12 @@ only reaches allowlisted package registries. A forwarder inside the sandbox expo
 the sandbox. Without `proxy_token` the command runs offline.
 
 When there is no command, the pinned Go, Node and Python templates run first if they recognise the
-layout. Otherwise the runner derives a script from the repository's GitHub Actions workflow
+layout. There are two exceptions. With network access, a Go module with a `go.sum` and no
+`vendor/modules.txt` goes straight to the derived script, or to `go test ./...` when nothing was
+derived. The other is a Node layout recognised only by a file under a nested `test/`
+directory (#383): such trees matched nothing before, so the derived script below still runs first and
+the pinned template is the fallback. Otherwise the runner derives a script from the repository's GitHub
+Actions workflow
 (`.github/workflows/*.yml` triggered by `push` or `pull_request`: one linux job, its `run` steps in
 order, known `setup-*` actions mapped to the mounted runtimes or rustup/uv, everything that needs
 secrets skipped), then falls back to wider detection (a `package.json` test script, pytest, Cargo,
@@ -100,9 +126,15 @@ detection scripts) uses a per-job writable copy:
    read-only root and source mount, `/tmp` as a size-limited tmpfs, all capabilities dropped,
    `no-new-privileges`,
    Docker's default seccomp profile, memory (no swap), CPUs and processes limited from the runner's
-   resources. The image is an empty local image created with `docker import`; nothing is pulled. In
+   resources. The image is an empty local image created with `docker import`; nothing is pulled, and
+   the job's `openci-empty:<run>-<attempt>` image is removed when the job ends (also when the
+   sandbox probe fails after the import), so images do not accumulate. In
    command mode the Debian root is imported the same way and the container user stays the runner's
    user (root only on rootless Docker), so `apt-get` works only there.
+
+`run.sh` installs bubblewrap with `apt-get` when `bwrap` is missing and the runner has root or
+passwordless `sudo`, logging the outcome as `openci: bwrap=<already-present|installed|skipped|failed>`;
+if bubblewrap is still unavailable it falls back to Docker.
 
 
 Before the tests start, `sandbox.sh` runs a probe through the chosen backend that checks the
@@ -111,14 +143,16 @@ If neither backend works, the run ends with `error` and the tests are **not** ex
 There is no unprotected fallback.
 
 The runner host needs `curl`, `tar`, `coreutils`, `util-linux` (`prlimit`), `ldd`, and either `bwrap`
-or a Docker daemon the runner user can use (unix socket). Linux x86-64 only.
+or a Docker daemon the runner user can use (unix socket). `run.sh` installs `bwrap` with `apt-get`
+when it is missing and the runner has root or passwordless `sudo`, then falls back to Docker if
+bubblewrap is still unavailable. Linux x86-64 only.
 
 ## Time budget
 
-The workflow is limited to 61 minutes (`timeout-minutes: 61`), and `run.sh` has a 3570-second
+The workflow is limited to 181 minutes (`timeout-minutes: 181`), and `run.sh` has a 10770-second
 budget measured from its own start after the Fetch step. After provisioning and the source
 download, the test timeout is `min(timeout_sec, remaining budget)`, so a result is always reported
-before the job is cut off. A `timeout_sec` of 3600 gives up to about 3555 seconds of test time.
+before the job is cut off. A `timeout_sec` of 10800 gives up to about 10755 seconds of test time.
 
 ## Build (maintainers)
 

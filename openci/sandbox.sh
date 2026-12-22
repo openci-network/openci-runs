@@ -6,15 +6,17 @@
 # Sets SANDBOX_KIND, SANDBOX_BIN (the program the runner starts as if it were bwrap) and
 # SANDBOX_PRLIMIT. Docker enforces its limits itself (--pids-limit, --memory, --ulimit), and an
 # RLIMIT_NPROC on the Docker client would count every process of the host user, so there the
-# runner's prlimit call is pointed at /usr/bin/true.
+# runner's prlimit call is pointed at /usr/bin/true. The Docker fallback's per-job base image is
+# removed at job end by cleanup_sandbox (run.sh calls it before exec'ing report.mjs, and
+# select_sandbox installs it as the EXIT trap when the sourcing shell has none).
 
 PROBE_JS='const o=require("os"),n=require("net"),f=require("fs");const bad=Object.keys(o.networkInterfaces()).filter(k=>k!=="lo");let w=true;try{f.writeFileSync("/work/x","1")}catch{w=false}const s=n.connect({host:"1.1.1.1",port:53,timeout:3000});const end=r=>{console.log(bad.length||w||r?"PROBE_FAIL":"OPENCI_PROBE_OK");process.exit(0)};s.on("connect",()=>end(true));s.on("error",()=>end(false));s.on("timeout",()=>end(false))'
 
 # Mirrors the options of runner/src/sandbox.ts buildBwrapArgs, running a check instead of the tests.
 probe_sandbox() {
   local bin=$1 out
-  mkdir -p "$WORK/probe-work"
-  out=$(timeout 90 env -i "$bin" \
+  shift
+  out=$(timeout 90 "$@" env -i "$bin" \
     --unshare-user --unshare-ipc --unshare-pid --unshare-net --unshare-uts --unshare-cgroup --disable-userns \
     --die-with-parent --new-session --hostname openci --clearenv \
     --setenv HOME /tmp/home --setenv TMPDIR /tmp --setenv PATH /opt/node/bin \
@@ -23,6 +25,25 @@ probe_sandbox() {
     --ro-bind "$WORK/probe-work" /work --size 1048576 --tmpfs /tmp --dir /tmp/home --proc /proc --dev /dev \
     --remount-ro / --chdir /work -- /opt/node/bin/node -e "$PROBE_JS" 2>/dev/null </dev/null) || return 1
   [[ $out == OPENCI_PROBE_OK ]]
+}
+
+# Records whether a repository's own sandbox can start inside the job's: the outer options are command mode's (buildRootfsBwrapArgs in
+# runner/src/sandbox.ts), the inner layer is NESTED_LAYER in runner/src/rootfs.ts. Sets SANDBOX_NESTED (ok or blocked) and, when it
+# is blocked, SANDBOX_NESTED_REASON. Call it after select_sandbox.
+probe_nested() {
+  local out
+  SANDBOX_NESTED=blocked SANDBOX_NESTED_REASON="the Docker sandbox does not allow it"
+  [[ $SANDBOX_KIND == bwrap ]] || return 0
+  if out=$(cd / && timeout 30 "${JOB_USER[@]}" env -i "$SANDBOX_BIN" \
+    --unshare-user --unshare-ipc --unshare-pid --unshare-net --unshare-uts --unshare-cgroup --uid 0 --gid 0 --cap-add CAP_SETFCAP \
+    --die-with-parent --new-session --clearenv --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --ro-bind / / --proc /proc --dev /dev -- \
+    /usr/bin/unshare --user --map-root-user --mount -- /usr/bin/setpriv --bounding-set -all,+setfcap,+sys_admin,+net_admin -- \
+    "$SANDBOX_BIN" --ro-bind / / true 2>&1 </dev/null); then
+    SANDBOX_NESTED=ok SANDBOX_NESTED_REASON=""
+  else
+    out=${out%%$'\n'*}
+    SANDBOX_NESTED_REASON=${out:-the probe failed without a message}
+  fi
 }
 
 docker_endpoint() {
@@ -48,6 +69,14 @@ write_docker_wrapper() {
   printf '%s' "$wrapper"
 }
 
+# Removes the per-job base image imported by use_docker. Idempotent and best-effort, so the
+# job report is still produced when the daemon is already gone.
+cleanup_sandbox() {
+  [[ -n ${SANDBOX_IMAGE:-} ]] || return 0
+  DOCKER_HOST=$SANDBOX_DOCKER_HOST "$SANDBOX_DOCKER" rmi -f "$SANDBOX_IMAGE" >/dev/null 2>&1 || true
+  SANDBOX_IMAGE=""
+}
+
 use_docker() {
   local docker host image=$1 label=$2
   docker=$(command -v docker) && [[ $docker =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
@@ -55,18 +84,40 @@ use_docker() {
   DOCKER_HOST=$host "$docker" version --format '{{.Server.Version}}' >/dev/null 2>&1 || return 1
   export DOCKER_HOST=$host
   tar -cf - -T /dev/null | "$docker" import - "$image" >/dev/null 2>&1 || return 1
+  SANDBOX_DOCKER=$docker SANDBOX_DOCKER_HOST=$host SANDBOX_IMAGE=$image
   SANDBOX_BIN=$(write_docker_wrapper "$docker" "$host" "$image" "$label")
-  probe_sandbox "$SANDBOX_BIN"
+  if ! probe_sandbox "$SANDBOX_BIN"; then
+    cleanup_sandbox
+    return 1
+  fi
 }
 
 select_sandbox() {
-  local image=$1 label=$2 bwrap
-  if bwrap=$(command -v bwrap) && SANDBOX_PRLIMIT=$(command -v prlimit) && probe_sandbox "$bwrap"; then
+  local image=$1 label=$2 bwrap root
+  mkdir -p "$WORK/probe-work"
+  # The job's user may read and run the runtimes, but root owns them: root runs bun again after the job. Only the Debian template is
+  # that user's, because it holds files nobody else may read; it is copied before the job starts and never run by root.
+  if ((${#JOB_USER[@]})); then
+    chmod 711 "$WORK"
+    chmod 755 "$WORK/probe-work"
+    for root in "$RUNTIMES"/*; do
+      if [[ $root == */debian ]]; then chown -RhP "$JOB_UID:$JOB_UID" "$root"; elif [[ -d $root ]]; then chmod -R a+rX "$root"; fi
+    done
+  fi
+  if bwrap=$(command -v bwrap) && SANDBOX_PRLIMIT=$(command -v prlimit) && probe_sandbox "$bwrap" "${JOB_USER[@]}"; then
     SANDBOX_BIN=$bwrap
     SANDBOX_KIND=bwrap
-  elif [[ -x /usr/bin/true ]] && use_docker "$image" "$label"; then
+    return 0
+  fi
+  # Docker isolates root itself, and its client needs the runner's own user.
+  if ((${#JOB_USER[@]})); then chown -RhP 0:0 "$WORK"; fi
+  JOB_USER=()
+  if [[ -x /usr/bin/true ]] && use_docker "$image" "$label"; then
     SANDBOX_KIND=docker
     SANDBOX_PRLIMIT=/usr/bin/true
+    # A standalone shell that sources this file gets the cleanup on exit; run.sh owns its own EXIT
+    # trap (on_exit) which calls cleanup_sandbox before exec'ing report.mjs.
+    if [[ -z $(trap -p EXIT) ]]; then trap cleanup_sandbox EXIT; fi
   else
     return 1
   fi
