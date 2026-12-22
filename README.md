@@ -1,14 +1,14 @@
 # OpenCI runs
 
 A public, self-contained GitHub Actions workflow that runs the tests of one public repository
-commit inside a network-isolated sandbox and reports the result as a single log line.
+commit inside a sandbox and reports the result as a single log line.
 
 Nothing here needs a secret. The workflow has `permissions: contents: read`, never references the
 Actions token, and does not check out any repository.
 
 ## Contract
 
-Trigger: `workflow_dispatch` only, with four required and two optional string inputs.
+Trigger: `workflow_dispatch` only, with four required and four optional string inputs.
 
 | Input | Format |
 | --- | --- |
@@ -19,6 +19,7 @@ Trigger: `workflow_dispatch` only, with four required and two optional string in
 | `command_b64` | optional: base64 of a shell command (at most 4096 bytes, at most 8192 base64 characters) |
 | `proxy_token` | optional: opaque token, `[A-Za-z0-9._-]`, at most 256 characters; masked in the job log |
 | `runner_label` | optional: one more runner label, for jobs that need a bigger machine |
+| `visibility` | optional: `public` when nothing of the job is private, neither the repository nor a secret; otherwise `private` or `unknown`. On a runner that keeps its files in memory, a job with any value but `public` is not moved to a disk and ends with a clear `error` when the memory is too small. With the Docker fallback, Docker still keeps the job's root image in its own storage, usually on a disk. No value still counts as `public`, until the server sends one with every job |
 
 The run is named `OpenCI <run_id> <repo>@<sha>`; the single job is named `OpenCI` and runs on
 `[self-hosted, fishbowl]` with a 181-minute workflow limit.
@@ -94,11 +95,12 @@ Exit code 0 is `passed`, anything else is `failed`; no passing-test count is che
 uid 0 of its own single-id user namespace, never mapped to host root, and its only capability is
 `CAP_SETFCAP` inside that namespace, which nested user namespaces need.
 
-The network namespace stays empty. The only way out is a unix socket to a relay on the runner that
-opens TLS to the OpenCI proxy (`OPENCI1 <token>` preamble, then an ordinary HTTP forward proxy), which
-only reaches allowlisted package registries. A forwarder inside the sandbox exposes it at
-`127.0.0.1:3128` (`http_proxy`, `https_proxy`, apt and cargo are configured). The token never enters
-the sandbox. Without `proxy_token` the command runs offline.
+The sandbox has no network interface besides loopback. Commands reach the internet through a forwarder at `127.0.0.1:3128`
+(`http_proxy`, `https_proxy`, apt and cargo are configured) and a unix socket to `batch.js` on the runner. `run.sh` sets
+`OPENCI_NETWORK=direct`: **a command can reach any public host, not only package registries.** Refused are private, loopback,
+link-local and cloud metadata addresses, the runner host's own addresses, the usual mail and mining-pool ports and some known
+mining pools. A program that ignores the proxy variables has no way out. Without `OPENCI_NETWORK=direct` commands go through the
+OpenCI proxy instead, which only reaches allowlisted package registries and needs `proxy_token`; the token never enters the sandbox.
 
 When there is no command, the pinned Go, Node and Python templates run first if they recognise the
 layout. There are two exceptions. With network access, a Go module with a `go.sum` and no
@@ -109,15 +111,16 @@ the pinned template is the fallback. Otherwise the runner derives a script from 
 Actions workflow
 (`.github/workflows/*.yml` triggered by `push` or `pull_request`: one linux job, its `run` steps in
 order, known `setup-*` actions mapped to the mounted runtimes or rustup/uv, everything that needs
-secrets skipped), then falls back to wider detection (a `package.json` test script, pytest, Cargo,
-Gradle/Maven, a Makefile `test` target, Deno). Both run like a command, so they need the proxy to
-install anything. When none of this applies the result is `error` with a note that starts with
+secrets skipped; when that job's only checkout has a `sparse-checkout` the runner can read, it goes before the pinned templates and
+git in the sandbox fetches just those files, whatever the size of the repository), then falls back to wider detection (a `package.json` test script, pytest, Cargo,
+Gradle/Maven, a Makefile `test` target, Deno). Both run like a command, with the same
+way to the internet. When none of this applies the result is `error` with a note that starts with
 `no-tests:`.
 
 ## Isolation
 
 Tested code only ever runs inside one of these, and both have no network of their own (command mode
-reaches only the proxy relay described above), no credentials and a fixed environment. The pinned
+reaches the internet only through the forwarder described above, the pinned templates not at all), no credentials and a fixed environment. The pinned
 templates mount the source read-only; command mode (commands and workflow-derived or widened-
 detection scripts) uses a per-job writable copy:
 
@@ -146,6 +149,10 @@ The runner host needs `curl`, `tar`, `coreutils`, `util-linux` (`prlimit`), `ldd
 or a Docker daemon the runner user can use (unix socket). `run.sh` installs `bwrap` with `apt-get`
 when it is missing and the runner has root or passwordless `sudo`, then falls back to Docker if
 bubblewrap is still unavailable. Linux x86-64 only.
+
+A runner host may reach GitHub through a proxy (`HTTPS_PROXY` or `ALL_PROXY`). Percent-encode special
+characters in its user name and password; curl exits with 5 when it cannot parse the address. Unless the address clearly has no
+login, a failed download leaves only its exit code in the log.
 
 ## Time budget
 

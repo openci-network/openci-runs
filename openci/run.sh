@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entry point of the OpenCI workflow. Inputs arrive only as OPENCI_REPO, OPENCI_SHA, OPENCI_RUN_ID,
-# OPENCI_TIMEOUT_SEC and the optional OPENCI_COMMAND_B64 and OPENCI_PROXY_TOKEN, and are validated against
-# fixed patterns before anything uses them. The proxy address is a constant, never an input.
+# OPENCI_TIMEOUT_SEC and the optional OPENCI_COMMAND_B64, OPENCI_PROXY_TOKEN and OPENCI_VISIBILITY. All but the last are validated
+# against fixed patterns before anything uses them; any OPENCI_VISIBILITY but "public" or none means "not public". The proxy address is a constant, never an input.
 # Sourcing this file only defines functions (the tests use that); executing it runs the job.
 # Exactly one OPENCI_REPORT marker is printed; the exit code is 0 only when the tests passed.
 set -euo pipefail
@@ -90,6 +90,15 @@ on_signal() {
   exit "$1"
 }
 
+# Whether no proxy address can hold a login. Only then is a tool's error text shown: curl prints an address it cannot parse in full, and
+# a password can be cut, decoded or misplaced in it. ci.yml has the same function for its own downloads: change both together.
+no_proxy_login() {
+  local address plain='^((https?|socks(4a?|5h?)?):/{1,3})?([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?/?$'
+  for address in "${https_proxy-}" "${HTTPS_PROXY-}" "${all_proxy-}" "${ALL_PROXY-}"; do
+    if [[ -n $address && ! ${address,,} =~ $plain ]]; then return 1; fi
+  done
+}
+
 validate_inputs() {
   [[ ${OPENCI_REPO-} =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ && ${OPENCI_REPO#*/} != . && ${OPENCI_REPO#*/} != .. ]] || die "invalid repo input"
   [[ ${OPENCI_SHA-} =~ ^[0-9a-f]{40}$ ]] || die "invalid sha input"
@@ -113,16 +122,17 @@ ensure_bwrap() {
       bwrap_status=skipped
     elif [[ $(id -u) == 0 ]]; then
       as_root=()
-    elif sudo -n true 2>/dev/null; then
+    elif run_child sudo -n true 2>/dev/null; then
       # Passwordless sudo on an egress-only host (microVM runners): keep the proxy settings apt needs to reach the mirror.
       as_root=(sudo -n --preserve-env=http_proxy,https_proxy,HTTP_PROXY,HTTPS_PROXY,no_proxy,NO_PROXY)
     else
       bwrap_status=skipped
     fi
     if [[ $bwrap_status != skipped ]]; then
-      if timeout 180 "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null 2>&1 ||
-        { timeout 120 "${as_root[@]}" apt-get update -qq >/dev/null 2>&1 &&
-          timeout 180 "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null 2>&1; } &&
+      # bash runs a trap only after a foreground command ends, so anything that can take long goes through run_child.
+      if run_child timeout 180 "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null 2>&1 ||
+        { run_child timeout 120 "${as_root[@]}" apt-get update -qq >/dev/null 2>&1 &&
+          run_child timeout 180 "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null 2>&1; } &&
         command -v bwrap >/dev/null; then
         bwrap_status=installed
       else
@@ -149,7 +159,8 @@ uncover_proc() {
 
 # Sets WORK, the directory everything of the job lives in. Some runners keep the runner's own directory on a small RAM disk
 # (tmpfs) while the machine has a real disk: then the job goes to the roomiest of the given writable directories on a real disk,
-# and $OPENCI_DIR/work links to it for the workflow's clean-up step. Only public repositories run here and no secret is written.
+# and $OPENCI_DIR/work links to it for the workflow's clean-up step. What a job writes to a disk can be read from a snapshot of it, so
+# only a job with nothing private is moved. A server that does not send OPENCI_VISIBILITY yet runs public repositories only.
 choose_work_dir() {
   local dir type free best="" best_free
   read -r type best_free < <(df -PTm "$OPENCI_DIR" | awk 'NR == 2 { print $2, $5 }')
@@ -160,7 +171,9 @@ choose_work_dir() {
     chmod 711 "$OPENCI_DIR"
     "${JOB_USER[@]}" test -x "$OPENCI_DIR" || type=unreachable best_free=0
   fi
-  if [[ $type == tmpfs || $type == ramfs || $type == unreachable ]]; then
+  if [[ ${OPENCI_VISIBILITY:-public} != public ]]; then
+    [[ $type != unreachable ]] || die "the job's directory on this runner cannot be used, and a job that is not public is not moved to a disk"
+  elif [[ $type == tmpfs || $type == ramfs || $type == unreachable ]]; then
     for dir in "$@"; do
       [[ -d $dir && -w $dir ]] && "${JOB_USER[@]}" test -x "$dir" || continue
       # The runtimes and the job's own programs start from here, so a disk mounted noexec is no use.
@@ -179,11 +192,11 @@ choose_work_dir() {
 }
 
 # Prints the start of what the job program wrote to stderr, on one line, for the runner log. The program's environment holds the proxy
-# token, and the source proxy's password when that address has a login. The token has a fixed alphabet and at most 256 characters, so
-# it can be looked for; a password cannot (cut, decoded, any character), so with a login no text is shown.
+# token and the source proxy's address. The token has a fixed alphabet and at most 256 characters, so it can be looked for; a password
+# cannot, so no text is shown when that address may hold a login.
 start_error() {
-  local text proxy=${HTTPS_PROXY:-${https_proxy-}}
-  if [[ $proxy == *@* ]]; then echo "(withheld: the source proxy's address holds a login)"; return; fi
+  local text
+  if ! no_proxy_login; then echo "(withheld: the source proxy's address may hold a login)"; return; fi
   text=$(head -c 4000 "$1" | tr -c '[:print:]' ' ')
   if [[ -n ${OPENCI_PROXY_TOKEN-} && $text == *"$OPENCI_PROXY_TOKEN"* ]]; then text="(withheld: the message holds the proxy token)"; fi
   printf '%s\n' "${text:0:500}"
@@ -236,12 +249,23 @@ free_mb=$(df -Pm "$WORK" | awk 'NR == 2 { print $4 }')
 [[ $free_mb =~ ^[0-9]+$ ]] || die "could not read free disk space"
 SOURCE_UNPACKED_MB=$((free_mb - SOURCE_DISK_RESERVE_MB))
 ((SOURCE_UNPACKED_MB > 4096)) && SOURCE_UNPACKED_MB=4096
+if ((SOURCE_UNPACKED_MB < 256)) && [[ ${OPENCI_VISIBILITY:-public} != public ]]; then
+  die "not enough free space in the job's directory on this runner (${free_mb} MB), and a job that is not public is not moved to a disk"
+fi
 ((SOURCE_UNPACKED_MB >= 256)) || die "repository is too large for OpenCI: the runner has only ${free_mb} MB of free disk"
 SANDBOX_TMP_MB=$((free_mb - SOURCE_DISK_RESERVE_MB))
 ((SANDBOX_TMP_MB > SANDBOX_TMP_CAP_MB)) && SANDBOX_TMP_MB=$SANDBOX_TMP_CAP_MB
 ((SANDBOX_TMP_MB >= 1024)) || SANDBOX_TMP_MB=1024
-if ! run_child bash "$OPENCI_DIR/provision.sh" "$RUNTIMES" >"$WORK/provision.log" 2>&1; then
-  tail -n 5 "$WORK/provision.log"
+provision_status=0
+run_child bash "$OPENCI_DIR/provision.sh" "$RUNTIMES" >"$WORK/provision.log" 2>&1 || provision_status=$?
+if ((provision_status != 0)); then
+  if no_proxy_login; then
+    echo "openci: provisioning failed (exit $provision_status)"
+    # The report marker below needs a line of its own, also when the log ends without a newline.
+    printf '%s\n' "$(tail -n 5 "$WORK/provision.log")"
+  else
+    echo "openci: provisioning failed (exit $provision_status): (withheld: the source proxy's address may hold a login)"
+  fi
   die "could not provision the pinned runtimes"
 fi
 source "$OPENCI_DIR/sandbox.sh"
@@ -292,6 +316,8 @@ run_child timeout --kill-after=5 "$((remaining - 5))" "${JOB_USER[@]}" env -i "$
 if [[ ! -s $result ]]; then echo "openci: the job program gave no result (exit $batch_status): $(start_error "$WORK/batch.err")"; fi
 
 # exec replaces this shell, so its EXIT trap never runs: remove the Docker base image here.
-REPORTED=1
+# REPORTED stays 0, so a signal during cleanup still gets on_exit's fallback marker. From here on signals are ignored, and exec
+# keeps them ignored in report.mjs: a signal before it has printed would otherwise end the job without a marker.
 cleanup_sandbox
+trap '' INT TERM HUP
 exec "$RUNTIMES/bun/bin/bun" "$OPENCI_DIR/report.mjs" "$result"

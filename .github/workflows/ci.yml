@@ -36,6 +36,11 @@ on:
         required: false
         default: ''
         type: string
+      visibility:
+        description: 'Optional: public when nothing of the job is private (repository, secrets), else private or unknown; only a public job may use the disk of a runner that works in memory'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -65,14 +70,28 @@ jobs:
           fail() { echo 'OPENCI_REPORT:eyJzdGF0dXMiOiJlcnJvciIsImxvZyI6ImNvdWxkIG5vdCBmZXRjaCB0aGUgT3BlbkNJIGJ1bmRsZSJ9'; exit 1; }
           [[ $OPENCI_SELF_REPO =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || fail
           [[ $OPENCI_SELF_SHA =~ ^[0-9a-f]{40}$ ]] || fail
+          # Whether no proxy address can hold a login. Only then is a tool's error text shown: curl prints an address it cannot parse in full, and
+          # a password can be cut, decoded or misplaced in it. run.sh has the same function: change both together.
+          no_proxy_login() {
+            local address plain='^((https?|socks(4a?|5h?)?):/{1,3})?([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?/?$'
+            for address in "${https_proxy-}" "${HTTPS_PROXY-}" "${all_proxy-}" "${ALL_PROXY-}"; do
+              if [[ -n $address && ! ${address,,} =~ $plain ]]; then return 1; fi
+            done
+          }
           dir="$RUNNER_TEMP/openci"
           rm -rf "$dir"
           mkdir -m 700 "$dir"
           base="https://raw.githubusercontent.com/$OPENCI_SELF_REPO/$OPENCI_SELF_SHA/openci"
           for file in run.sh sandbox.sh provision.sh docker-shim.sh report.mjs batch.js; do
-            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --max-redirs 0 \
+            status=0
+            error=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --max-redirs 0 \
               --retry 3 --connect-timeout 15 --max-time 60 --max-filesize 4194304 \
-              --output "$dir/$file" "$base/$file" || fail
+              --output "$dir/$file" "$base/$file" 2>&1) || status=$?
+            if ((status != 0)); then
+              if ! no_proxy_login; then error="(withheld: the source proxy's address may hold a login)"; fi
+              echo "openci: could not fetch $file (curl exit $status): $error"
+              fail
+            fi
           done
 
       - name: Run tests in the sandbox
@@ -83,6 +102,7 @@ jobs:
           OPENCI_TIMEOUT_SEC: ${{ inputs.timeout_sec }}
           OPENCI_COMMAND_B64: ${{ inputs.command_b64 }}
           OPENCI_PROXY_TOKEN: ${{ inputs.proxy_token }}
+          OPENCI_VISIBILITY: ${{ inputs.visibility }}
         run: bash "$RUNNER_TEMP/openci/run.sh"
 
       - name: Clean up
