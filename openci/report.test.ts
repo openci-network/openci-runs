@@ -16,7 +16,7 @@ function markerBytes(status: Status, log: string): number {
   return MARKER.length + Buffer.from(line, "utf8").toString("base64").length;
 }
 
-function runResult(result: { status: Status; log: string; limit?: unknown }) {
+function runResult(result: { status: Status; log: string; limit?: unknown; scope?: unknown }) {
   const dir = mkdtempSync(join(tmpdir(), "openci-report-"));
   try {
     const path = join(dir, "result.json");
@@ -32,6 +32,7 @@ function runResult(result: { status: Status; log: string; limit?: unknown }) {
       status: string;
       log: string;
       limit?: string;
+      scope?: unknown;
     };
     return { line, ...decoded };
   } finally {
@@ -125,4 +126,15 @@ test("an over-limit report fits under the cap with a notice and useful tail", ()
   expect(result.log.startsWith(head)).toBe(true);
   expect(result.log.endsWith(tail)).toBe(true);
   expect(result.log.length).toBeGreaterThan(head.length + tail.length + CUT.length);
+});
+
+test("the scope is kept whole while the log around it is cut", () => {
+  const scope = { ran: "test (1)", jobs: 1, total: 51, more: false, notRun: Array.from({ length: 50 }, (_, i) => `test (${i}) ${"n".repeat(18)}`), tests: 3 };
+  for (const log of ["x".repeat(100_000), "\u0001".repeat(20_000), "한".repeat(20_000)]) {
+    const result = runResult({ status: "passed", log, scope });
+    expect(Buffer.byteLength(result.line)).toBeLessThanOrEqual(CAP);
+    expect(result.scope).toEqual(scope);
+    expect(result.log).toContain(CUT);
+  }
+  expect(runReport("passed", "ok").scope).toBeUndefined();
 });

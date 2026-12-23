@@ -7,7 +7,7 @@
 # SANDBOX_PRLIMIT. Docker enforces its limits itself (--pids-limit, --memory, --ulimit), and an
 # RLIMIT_NPROC on the Docker client would count every process of the host user, so there the
 # runner's prlimit call is pointed at /usr/bin/true. The Docker fallback's per-job base image is
-# removed at job end by cleanup_sandbox (run.sh calls it before exec'ing report.mjs, and
+# removed at job end by cleanup_sandbox (run.sh calls it before it starts report.mjs, and
 # select_sandbox installs it as the EXIT trap when the sourcing shell has none).
 # Commands that can take long go through run.sh's run_child, so a signal stops them at once. It must not be called inside $(...):
 # the main shell would not know the child. Their output goes through a file in WORK instead.
@@ -131,7 +131,7 @@ select_sandbox() {
     SANDBOX_KIND=docker
     SANDBOX_PRLIMIT=/usr/bin/true
     # A standalone shell that sources this file gets the cleanup on exit; run.sh owns its own EXIT
-    # trap (on_exit) which calls cleanup_sandbox before exec'ing report.mjs.
+    # trap (on_exit) and calls cleanup_sandbox before it starts report.mjs.
     if [[ -z $(trap -p EXIT) ]]; then trap cleanup_sandbox EXIT; fi
   else
     return 1

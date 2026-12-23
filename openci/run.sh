@@ -315,9 +315,19 @@ run_child timeout --kill-after=5 "$((remaining - 5))" "${JOB_USER[@]}" env -i "$
   >"$result" 2>"$WORK/batch.err" </dev/null || batch_status=$?
 if [[ ! -s $result ]]; then echo "openci: the job program gave no result (exit $batch_status): $(start_error "$WORK/batch.err")"; fi
 
-# exec replaces this shell, so its EXIT trap never runs: remove the Docker base image here.
-# REPORTED stays 0, so a signal during cleanup still gets on_exit's fallback marker. From here on signals are ignored, and exec
-# keeps them ignored in report.mjs: a signal before it has printed would otherwise end the job without a marker.
+# REPORTED stays 0, so a signal during cleanup still gets on_exit's fallback marker. From here on signals are ignored, also in
+# report.mjs: a signal before the report is out would otherwise replace the real one.
 cleanup_sandbox
 trap '' INT TERM HUP
-exec "$RUNTIMES/bun/bin/bun" "$OPENCI_DIR/report.mjs" "$result"
+# This shell takes the line and prints it: Bun drops what a full pipe does not take at once and still exits 0. Not through a file: the
+# disk may be full. Killed or unable to start, report.mjs leaves no line or half of one, which has no newline. Then this shell reports.
+report=$("$RUNTIMES/bun/bin/bun" "$OPENCI_DIR/report.mjs" "$result"; echo ".$?")
+report_status=${report##*.}
+report=${report%.*}
+if [[ ! $report =~ ^OPENCI_REPORT:[A-Za-z0-9+/]+=*$'\n'$ ]]; then
+  echo "openci: the report program gave no report (exit $report_status)"
+  die "the runner could not write its report"
+fi
+printf '%s' "$report"
+REPORTED=1
+exit "$report_status"
