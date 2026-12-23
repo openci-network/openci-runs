@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entry point of the OpenCI workflow. Inputs arrive only as OPENCI_REPO, OPENCI_SHA, OPENCI_RUN_ID,
-# OPENCI_TIMEOUT_SEC and the optional OPENCI_COMMAND_B64, OPENCI_PROXY_TOKEN and OPENCI_VISIBILITY. All but the last are validated
-# against fixed patterns before anything uses them; any OPENCI_VISIBILITY but "public" or none means "not public". The proxy address is a constant, never an input.
+# OPENCI_TIMEOUT_SEC and the optional OPENCI_COMMAND_B64, OPENCI_JOB_B64, OPENCI_PROXY_TOKEN and OPENCI_VISIBILITY. All but the last are validated
+# against fixed patterns before anything uses them; any OPENCI_VISIBILITY but "public", also none, means "not public". The proxy address is a constant, never an input.
 # Sourcing this file only defines functions (the tests use that); executing it runs the job.
 # Exactly one OPENCI_REPORT marker is printed; the exit code is 0 only when the tests passed.
 set -euo pipefail
@@ -22,6 +22,7 @@ OPENCI_PROXY_URL=tls://proxy.openci.network:8443
 # "direct": command mode reaches the internet from the runner host with minimal blocks; "proxy" goes through OPENCI_PROXY_URL.
 OPENCI_NETWORK=direct
 MAX_COMMAND_B64_CHARS=8192
+MAX_JOB_B64_CHARS=32768
 
 report_fixed() {
   printf 'OPENCI_REPORT:%s\n' "$(printf '{"status":"%s","log":"%s"}' "$1" "$2" | base64 -w0)" >&"$REPORT_FD"
@@ -108,6 +109,10 @@ validate_inputs() {
   # The command is decoded and checked again by the runner (UTF-8, at most 4096 bytes); here only its transport is vetted.
   local command_b64=${OPENCI_COMMAND_B64-}
   [[ $command_b64 =~ ^[A-Za-z0-9+/]*={0,2}$ ]] && ((${#command_b64} <= MAX_COMMAND_B64_CHARS)) || die "invalid command_b64 input"
+  # The job is decoded and checked again by the runner (JSON shape and size); here only its transport is vetted.
+  local job_b64=${OPENCI_JOB_B64-}
+  [[ $job_b64 =~ ^[A-Za-z0-9+/]*={0,2}$ ]] && ((${#job_b64} <= MAX_JOB_B64_CHARS)) || die "invalid job_b64 input"
+  [[ -z $job_b64 || -z $command_b64 ]] || die "job_b64 and command_b64 cannot both be set"
   [[ ${OPENCI_PROXY_TOKEN-} =~ ^[A-Za-z0-9._-]{0,256}$ ]] || die "invalid proxy_token input"
 }
 
@@ -160,7 +165,7 @@ uncover_proc() {
 # Sets WORK, the directory everything of the job lives in. Some runners keep the runner's own directory on a small RAM disk
 # (tmpfs) while the machine has a real disk: then the job goes to the roomiest of the given writable directories on a real disk,
 # and $OPENCI_DIR/work links to it for the workflow's clean-up step. What a job writes to a disk can be read from a snapshot of it, so
-# only a job with nothing private is moved. A server that does not send OPENCI_VISIBILITY yet runs public repositories only.
+# only a job whose server says that nothing of it is private is moved; without a word from the server it stays.
 choose_work_dir() {
   local dir type free best="" best_free
   read -r type best_free < <(df -PTm "$OPENCI_DIR" | awk 'NR == 2 { print $2, $5 }')
@@ -171,7 +176,7 @@ choose_work_dir() {
     chmod 711 "$OPENCI_DIR"
     "${JOB_USER[@]}" test -x "$OPENCI_DIR" || type=unreachable best_free=0
   fi
-  if [[ ${OPENCI_VISIBILITY:-public} != public ]]; then
+  if [[ ${OPENCI_VISIBILITY-} != public ]]; then
     [[ $type != unreachable ]] || die "the job's directory on this runner cannot be used, and a job that is not public is not moved to a disk"
   elif [[ $type == tmpfs || $type == ramfs || $type == unreachable ]]; then
     for dir in "$@"; do
@@ -249,7 +254,7 @@ free_mb=$(df -Pm "$WORK" | awk 'NR == 2 { print $4 }')
 [[ $free_mb =~ ^[0-9]+$ ]] || die "could not read free disk space"
 SOURCE_UNPACKED_MB=$((free_mb - SOURCE_DISK_RESERVE_MB))
 ((SOURCE_UNPACKED_MB > 4096)) && SOURCE_UNPACKED_MB=4096
-if ((SOURCE_UNPACKED_MB < 256)) && [[ ${OPENCI_VISIBILITY:-public} != public ]]; then
+if ((SOURCE_UNPACKED_MB < 256)) && [[ ${OPENCI_VISIBILITY-} != public ]]; then
   die "not enough free space in the job's directory on this runner (${free_mb} MB), and a job that is not public is not moved to a disk"
 fi
 ((SOURCE_UNPACKED_MB >= 256)) || die "repository is too large for OpenCI: the runner has only ${free_mb} MB of free disk"
@@ -303,7 +308,7 @@ run_child timeout --kill-after=5 "$((remaining - 5))" "${JOB_USER[@]}" env -i "$
   PATH=/usr/bin:/bin HOME="$WORK/home" \
   OPENCI_BWRAP="$SANDBOX_BIN" OPENCI_PRLIMIT="$SANDBOX_PRLIMIT" OPENCI_WORK_DIR="$WORK/jobs" \
   OPENCI_GOROOT="$RUNTIMES/go" OPENCI_NODE_ROOT="$RUNTIMES/node" OPENCI_PYTHON_ROOT="$RUNTIMES/python" \
-  OPENCI_ROOTFS="$RUNTIMES/debian" OPENCI_COMMAND_B64="${OPENCI_COMMAND_B64-}" \
+  OPENCI_ROOTFS="$RUNTIMES/debian" OPENCI_COMMAND_B64="${OPENCI_COMMAND_B64-}" OPENCI_JOB_B64="${OPENCI_JOB_B64-}" \
   OPENCI_PROXY_URL="$OPENCI_PROXY_URL" OPENCI_PROXY_TOKEN="${OPENCI_PROXY_TOKEN-}" OPENCI_NETWORK="$OPENCI_NETWORK" \
   OPENCI_NESTED_SANDBOX="$SANDBOX_NESTED" \
   OPENCI_MEM_MB="$SANDBOX_MEM_MB" OPENCI_CPUS="$SANDBOX_CPUS" OPENCI_TMP_MB="$SANDBOX_TMP_MB" \

@@ -8,7 +8,7 @@ Actions token, and does not check out any repository.
 
 ## Contract
 
-Trigger: `workflow_dispatch` only, with four required and four optional string inputs.
+Trigger: `workflow_dispatch` only, with four required and five optional string inputs.
 
 | Input | Format |
 | --- | --- |
@@ -17,9 +17,10 @@ Trigger: `workflow_dispatch` only, with four required and four optional string i
 | `run_id` | UUID |
 | `timeout_sec` | integer `1..10800` |
 | `command_b64` | optional: base64 of a shell command (at most 4096 bytes, at most 8192 base64 characters) |
+| `job_b64` | optional: base64 of UTF-8 JSON `{"file": ".github/workflows/ci.yml", "job": "test", "matrix": {...}, "event": {"name": "pull_request", "action": "...", "headRef": "...", "baseRef": "..."}}` (event name is `pull_request` or `push`) selecting exactly one workflow job and matrix combination (at most 32768 base64 characters); the runner never falls back to another job, `.openci.yml`, layout detection or the offline Go template. A server may send it only after this `ci.yml` is published, because GitHub rejects an undeclared input with 422 |
 | `proxy_token` | optional: opaque token, `[A-Za-z0-9._-]`, at most 256 characters; masked in the job log |
 | `runner_label` | optional: one more runner label, for jobs that need a bigger machine |
-| `visibility` | optional: `public` when nothing of the job is private, neither the repository nor a secret; otherwise `private` or `unknown`. On a runner that keeps its files in memory, a job with any value but `public` is not moved to a disk and ends with a clear `error` when the memory is too small. With the Docker fallback, Docker still keeps the job's root image in its own storage, usually on a disk. No value still counts as `public`, until the server sends one with every job |
+| `visibility` | optional: `public` when nothing of the job is private, neither the repository nor a secret; otherwise `private` or `unknown`. On a runner that keeps its files in memory, a job with any value but `public`, or with none, is not moved to a disk and ends with a clear `error` when the memory is too small. With the Docker fallback, Docker still keeps the job's root image in its own storage, usually on a disk. |
 
 The run is named `OpenCI <run_id> <repo>@<sha>`; the single job is named `OpenCI` and runs on
 `[self-hosted, fishbowl]` with a 181-minute workflow limit.
@@ -57,9 +58,9 @@ after the sandbox is chosen.
 3. `batch.js` is the OpenCI runner's `batch.ts` bundled for Bun. It downloads the commit archive
    unauthenticated from `codeload.github.com` (no redirects, size and entry limits, no links or
    path escapes), applies a static policy scan, and runs the selected command in the sandbox. Without
-   a caller or `.openci.yml` command it first tries the pinned Go, Node and Python templates and,
-   when those do not match, derives a script from the repository workflow or wider detection (both
-   run in command mode, described below). A Node layout found only under a nested `test/` directory
+   a caller or `.openci.yml` command it derives a script from the repository workflow, then tries the
+   pinned Go, Node and Python templates, then wider detection (derived scripts and wider detection run
+   in command mode, described below). Without network access the templates come before the workflow. A Node layout found only under a nested `test/` directory
    is new to detection and keeps that order: the derived script runs first and the pinned template
    only when nothing was derived. With network access, a Go module with a `go.sum` and no
    `vendor/modules.txt` skips the Go template: it runs the derived script, or `go test ./...`, in
@@ -102,8 +103,12 @@ link-local and cloud metadata addresses, the runner host's own addresses, the us
 mining pools. A program that ignores the proxy variables has no way out. Without `OPENCI_NETWORK=direct` commands go through the
 OpenCI proxy instead, which only reaches allowlisted package registries and needs `proxy_token`; the token never enters the sandbox.
 
-When there is no command, the pinned Go, Node and Python templates run first if they recognise the
-layout. There are two exceptions. With network access, a Go module with a `go.sum` and no
+When there is no command and there is network access, a script derived from the repository's GitHub
+Actions workflow runs before the pinned templates, because they install nothing. So that tests are not
+replaced by a lint or build job, this needs one of two clear signs: the picked job runs a known test
+command, or the imports at the top of a test file name a test tool from outside the runtime. When
+neither is certain, the template runs first. Without a workflow, or without network access, the
+pinned Go, Node and Python templates run first if they recognise the layout. There are two exceptions. With network access, a Go module with a `go.sum` and no
 `vendor/modules.txt` goes straight to the derived script, or to `go test ./...` when nothing was
 derived. The other is a Node layout recognised only by a file under a nested `test/`
 directory (#383): such trees matched nothing before, so the derived script below still runs first and
@@ -111,7 +116,7 @@ the pinned template is the fallback. Otherwise the runner derives a script from 
 Actions workflow
 (`.github/workflows/*.yml` triggered by `push` or `pull_request`: one linux job, its `run` steps in
 order, known `setup-*` actions mapped to the mounted runtimes or rustup/uv, everything that needs
-secrets skipped; when that job's only checkout has a `sparse-checkout` the runner can read, it goes before the pinned templates and
+secrets skipped, and so is every step that pushes, publishes or deploys; when that job's only checkout has a `sparse-checkout` the runner can read, it goes before the pinned templates and
 git in the sandbox fetches just those files, whatever the size of the repository), then falls back to wider detection (a `package.json` test script, pytest, Cargo,
 Gradle/Maven, a Makefile `test` target, Deno). Both run like a command, with the same
 way to the internet. When none of this applies the result is `error` with a note that starts with

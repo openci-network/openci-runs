@@ -25,6 +25,11 @@ on:
         required: false
         default: ''
         type: string
+      job_b64:
+        description: 'Optional base64 of UTF-8 JSON selecting one workflow job, matrix combination and event'
+        required: false
+        default: ''
+        type: string
       proxy_token:
         description: 'Optional short-lived token for registry access through the OpenCI proxy'
         required: false
@@ -37,7 +42,7 @@ on:
         default: ''
         type: string
       visibility:
-        description: 'Optional: public when nothing of the job is private (repository, secrets), else private or unknown; only a public job may use the disk of a runner that works in memory'
+        description: 'Optional: public when nothing of the job is private (repository, secrets), else private or unknown; none counts as unknown; only a public job may use the disk of a runner that works in memory'
         required: false
         default: ''
         type: string
@@ -101,6 +106,7 @@ jobs:
           OPENCI_RUN_ID: ${{ inputs.run_id }}
           OPENCI_TIMEOUT_SEC: ${{ inputs.timeout_sec }}
           OPENCI_COMMAND_B64: ${{ inputs.command_b64 }}
+          OPENCI_JOB_B64: ${{ inputs.job_b64 }}
           OPENCI_PROXY_TOKEN: ${{ inputs.proxy_token }}
           OPENCI_VISIBILITY: ${{ inputs.visibility }}
         run: bash "$RUNNER_TEMP/openci/run.sh"

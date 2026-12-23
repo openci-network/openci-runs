@@ -80,6 +80,12 @@ openci_checkout() {
     local depth=(--depth "$2"); [ "$2" != 0 ] || depth=()
     if git -C /work init -q && git -C /work fetch -q "${"$"}{depth[@]}" "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA" && git -C /work reset -q FETCH_HEAD; then
       git -C /work remote add origin "https://github.com/$GITHUB_REPOSITORY"
+      # GitHub leaves the paths with export-ignore in .gitattributes out of its archives, often the tests.
+      local missing; missing=$(git -C /work ls-files -d -z | tr -cd '\0' | wc -c)
+      if [ "$missing" -gt 0 ]; then
+        if git -C /work ls-files -d -z | git -C /work checkout-index -q -z --stdin; then echo "[openci] note: added $missing files that the source archive leaves out" >&2
+        else echo "[openci] note: $missing files that the source archive leaves out could not all be added" >&2; fi
+      fi
     else
       echo "[openci] note: the commit could not be fetched; continuing with a one-commit repository" >&2
       git -C /work add -A -f && git -C /work -c user.name=openci -c user.email=runner@openci.network commit -q --no-verify --allow-empty -m "OpenCI checkout of $GITHUB_SHA" ||
@@ -132,6 +138,8 @@ var TOOL_PACKAGES = {
   "g++": "g++",
   gcc: "gcc libc6-dev",
   git: "git ca-certificates",
+  gpg: "gnupg",
+  gpg2: "gnupg2",
   jq: "jq",
   "ld.lld": "lld",
   lld: "lld",
@@ -326,6 +334,527 @@ function listTree(root, dir = "") {
 // runner/src/workflow.ts
 import { posix } from "path";
 
+// runner/src/shell-words.ts
+var KEYWORD = /^(?:then|do|else|elif|if|while|until|time|!|\{|\})$/;
+var ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
+function shellCommands(script) {
+  const commands = [];
+  const frames = [{ close: "", words: [], word: null, quoted: false }];
+  let documents = [];
+  const endWord = (frame) => {
+    if (frame.word !== null && !(frame.words.length === 0 && (KEYWORD.test(frame.word) || ASSIGNMENT.test(frame.word))))
+      frame.words.push(frame.word);
+    frame.word = null;
+  };
+  const endCommand = (frame) => {
+    endWord(frame);
+    if (frame.words.length > 0)
+      commands.push(frame.words);
+    frame.words = [];
+  };
+  let i = 0;
+  while (i < script.length) {
+    const frame = frames.at(-1);
+    const ch = script[i];
+    const add = (text) => void (frame.word = (frame.word ?? "") + text);
+    if (ch === "\\") {
+      if (script[i + 1] !== `
+`)
+        add(script[i + 1] ?? "");
+      i += 2;
+    } else if (script.startsWith("$((", i)) {
+      const end = script.indexOf("))", i);
+      add("$");
+      i = end < 0 ? script.length : end + 2;
+    } else if (script.startsWith("$" + "{", i)) {
+      const close = script[i + 2] === "{" ? "}}" : "}";
+      const end = script.indexOf(close, i);
+      const next = end < 0 ? script.length : end + close.length;
+      add(script.slice(i, next));
+      i = next;
+    } else if (script.startsWith("$(", i) || ch === "`" && frame.close !== "`") {
+      add("$");
+      frames.push({ close: ch === "$" ? ")" : "`", words: [], word: null, quoted: false });
+      i += ch === "$" ? 2 : 1;
+    } else if (ch === '"') {
+      add("");
+      frame.quoted = !frame.quoted;
+      i++;
+    } else if (ch === frame.close && !frame.quoted) {
+      endCommand(frame);
+      frames.pop();
+      i++;
+    } else if (frame.quoted) {
+      add(ch);
+      i++;
+    } else if (ch === "'") {
+      const end = script.indexOf("'", i + 1);
+      add(script.slice(i + 1, end < 0 ? script.length : end));
+      i = end < 0 ? script.length : end + 1;
+    } else if (ch === "#" && frame.word === null) {
+      const end = script.indexOf(`
+`, i);
+      i = end < 0 ? script.length : end;
+    } else if (script.startsWith("<<<", i)) {
+      add("<<<");
+      endWord(frame);
+      i += 3;
+    } else if (script.startsWith("<<", i)) {
+      const [all, name] = /^<<-?[ \t]*([^\s;&|<>()]*)/.exec(script.slice(i, i + 200));
+      documents.push(name.replace(/["'\\]/g, ""));
+      i += all.length;
+    } else if (ch === `
+`) {
+      endCommand(frame);
+      i++;
+      for (const name of documents) {
+        while (i < script.length) {
+          const end = script.indexOf(`
+`, i);
+          const line = script.slice(i, end < 0 ? script.length : end);
+          i = end < 0 ? script.length : end + 1;
+          if (line.trim() === name)
+            break;
+        }
+      }
+      documents = [];
+    } else if (ch === "&" && (/[<>]$/.test(frame.word ?? "") || script[i + 1] === ">")) {
+      add(ch);
+      i++;
+    } else if (";&|()".includes(ch)) {
+      endCommand(frame);
+      if (ch === "(")
+        frames.push({ close: ")", words: [], word: null, quoted: false });
+      i++;
+    } else if (/\s/.test(ch)) {
+      endWord(frame);
+      i++;
+    } else {
+      add(ch);
+      i++;
+    }
+  }
+  while (frames.length > 0)
+    endCommand(frames.pop());
+  return commands;
+}
+var WRAPPER = /^(?:xargs|env|exec|nohup|timeout|nice|command)$/;
+function toolWords(words) {
+  let result = words;
+  if (result[0] === "sudo")
+    result = result.slice(1 + result.slice(1).findIndex((word) => !/^-[EnHS]$/.test(word) && !ASSIGNMENT.test(word)));
+  if (/^python3?$/.test(result[0] ?? "") && result[1] === "-m")
+    result = result.slice(2);
+  return result;
+}
+var PLAIN_OPTION = /^(?:-[yqgUDE]|-qq|-yq|-qy|-yqq|--(?:yes|assume-yes|quiet|global|upgrade|user|locked|force|no-cache|no-cache-dir|no-install-recommends|break-system-packages|cask|frozen-lockfile|immutable|ignore-scripts|no-audit|no-fund|no-package-lock|prefer-offline|save-dev|legacy-peer-deps|require-hashes))$/;
+var PACKAGE = /^(?:@[\w-]+\/)?\w[\w+-]*(?:\[[\w,-]+\])?(?:(?:@|[=~!]=|=)(?:latest|[\^~]?\d+(?:\.[\dx*]+)*))?$|^[\w-]+\.[\w.-]+(?:\/[\w.-]+)+@(?:latest|v\d+(?:\.\d+)*)$/;
+function isInstallCommand(words) {
+  const [tool, ...all] = toolWords(words);
+  const rest = all.filter((word, i) => {
+    const file = /^(?:-r|--requirement)$/.test(all[i - 1] ?? "") && /^[\w./-]+\.txt$/.test(word);
+    return !PLAIN_OPTION.test(word) && !file && !(/^(?:-r|--requirement)$/.test(word) && /\.txt$/.test(all[i + 1] ?? ""));
+  });
+  const verb = `${tool} ${rest[0]}`;
+  const packages = (from) => rest.slice(from).every((word) => PACKAGE.test(word));
+  if (INSTALLER.test(verb) || GLOBAL_INSTALLER.test(verb) || /^(?:npm ci|yarn (?:install|add)|apt(?:-get)? (?:update|upgrade)|cargo fetch)$/.test(verb))
+    return packages(1);
+  if (tool === "go" && rest[0] === "mod" && rest[1] === "download")
+    return packages(2);
+  return tool === "rustup" && /^(?:toolchain install|component add|target add)$/.test(`${rest[0]} ${rest[1]}`) && packages(2);
+}
+var named = (word) => word.slice(word.lastIndexOf("/") + 1);
+var SUDO_OPTION = /^(?:-[EnHS]+|--(?:preserve-env(?:=.*)?|non-interactive|set-home|stdin|(?:user|group)=root))$/;
+var SUDO = /^(?:\/usr\/bin\/)?sudo$/;
+function needsRealSudo(script) {
+  const unknown = (args) => {
+    let i = 0;
+    while (i < args.length && (SUDO_OPTION.test(args[i]) || /^(?:-[ug]|--(?:user|group))$/.test(args[i]))) {
+      if (!SUDO_OPTION.test(args[i]) && args[++i] !== "root")
+        return true;
+      i++;
+    }
+    return args[i] !== "--" && args[i]?.startsWith("-") === true;
+  };
+  return shellCommands(script).some((words) => {
+    const [command, ...rest] = words;
+    if (SUDO.test(command))
+      return unknown(rest);
+    if (command.endsWith("/sudo"))
+      return true;
+    if (WRAPPER.test(command)) {
+      if (command === "command" && /^-[vV]$/.test(rest[0] ?? ""))
+        return false;
+      const at = rest.findIndex((word) => !/^(?:-.*|\d+\w?|\{\})$/.test(word) && !ASSIGNMENT.test(word));
+      return SUDO.test(rest[at] ?? "") ? unknown(rest.slice(at + 1)) : rest[at]?.endsWith("/sudo") === true;
+    }
+    const inner = /^(?:ba|da)?sh$/.test(named(command)) ? rest[rest.findIndex((word) => /^-[a-z]*c$/.test(word)) + 1] : undefined;
+    return inner !== undefined && rest.some((word) => /^-[a-z]*c$/.test(word)) && needsRealSudo(inner);
+  });
+}
+var INSTALLER = /^(?:apt-get|apt|dnf|microdnf|yum|brew|snap|choco|conda|mamba|pipx|pip3?|gem|cargo|go) install$|^apk add$/;
+var GLOBAL_INSTALLER = /^(?:npm|pnpm|bun) (?:install|i|add)$/;
+var BARE_OPTION = /^(?:-[yqgU]|-qq|-yq|-qy|-yqq|--(?:yes|assume-yes|quiet|global|upgrade|user|locked|force|no-cache|no-cache-dir|no-install-recommends|break-system-packages|cask))$|^--[\w-]+=/;
+function installedPrograms(script) {
+  return shellCommands(script).flatMap((command) => {
+    const [tool, ...rest] = toolWords(command);
+    const at = rest.findIndex((word) => !BARE_OPTION.test(word));
+    const verb = `${tool} ${rest[at]}`;
+    if (!INSTALLER.test(verb) && !(GLOBAL_INSTALLER.test(verb) && rest.some((word) => word === "-g" || word === "--global")))
+      return [];
+    const packages = rest.slice(at + 1).filter((word, i, all) => !/^-|[<>]/.test(word) && (i === 0 || BARE_OPTION.test(all[i - 1]) || !/^-|[<>]$/.test(all[i - 1])));
+    return packages.flatMap((word) => {
+      const name = word.replace(/(?:@|==|=).*$/, "");
+      if (tool === "go")
+        return /^[\w-]+\.[\w.-]+\//.test(name) ? [named(name)] : [];
+      if (name === "protobuf-compiler")
+        return ["protoc"];
+      return /^[\w.+-]+$/.test(name) && !name.startsWith(".") ? [name] : [];
+    });
+  });
+}
+
+// runner/src/delivery.ts
+var NEVER_SENDS = "publishes or deploys, which OpenCI never does";
+var ONLY_TEXT = /^(?:echo|printf|grep|egrep|rg|sed|awk|jq|test|\[|\[\[|which|type|man|cat|ls|cp|mv|rm|mkdir|chmod|apt|apt-get|apk|brew|pip3?|pipx?|shellcheck|openci_\w+)$/;
+var STARTS = /^(?:sudo|doas|env|command|exec|builtin|time|timeout|nohup|nice|ionice|stdbuf|setsid|xargs|parallel|retry|xvfb-run|npx|bunx|pnpx|uvx|pipx|uv|poetry|pipenv|pdm|hatch|rye|bundle|dotenv|cross-env|mise|nix|nix-shell|direnv|conda|micromamba|npm|pnpm|yarn|bun|deno|corepack|docker|podman)$/;
+var STARTS_WITH = /^(?:-.*|\w+=.*|\d+\w?|run|exec|x|dlx|shell|develop|tool)$/;
+var SHELL = /^(?:ba|z|da|k|a)?sh$/;
+var RUNS_TEXT = /^(?:(?:ba|z|da|k|a)?sh|eval|su|nix|nix-shell|xargs|concurrently|docker|podman)$/;
+var RUNS_FILE = /^(?:(?:ba|z|da|k|a)?sh|source|\.|python(?:3(?:\.\d+)?)?|node|bun|deno|tsx|ts-node|ruby|perl|php|pwsh)$/;
+var RUNS_TASKS = /^(?:make|gmake|just|task|rake|gulp|grunt|nx|turbo|mage|invoke|inv|ant|composer|poe|nox|tox|hatch|pdm|deno)$/;
+var PACKAGE_MANAGER = /^(?:npm|pnpm|yarn|bun)$/;
+var DRY_RUN = /^--(?:dry-?run|just-print|no-publish|skip-publish|snapshot|noop|no-push)(?:=(?!false|none|never).*)?$|^--(?:skip=publish|publish=never|push=false|help|version)$/;
+var SHORT_DRY_RUN = /^(?:git|make|gmake|cargo|rsync)$/;
+var SENDING_NAME = /(?:^|[^a-z])(?:un)?(?:deploy|publish)(?!ed|er|ment|able|ing)|(?:^|[^a-z])(?:push|semantic-release|gh-pages)(?:$|[^a-z])/i;
+var RELEASE_NAME = /(?:^|[^a-z])release(?!d|s\b)/i;
+var RELEASE_FILE = /^(?:(?:do|make|run|create|push|upload|cut)[-_])?release(?:\.\w+)?$/i;
+var SENDS_AND = /(?:deploy|publish|release|push)[-_: ]?(?:and|n|then)[-_: ]|[-_: ](?:and|n|then)[-_: ]?(?:deploy|publish|release|push)/i;
+var STAYS = /(?<!la|at|con)test(?!net|flight|[-_ ]?pypi)|spec\b|check|lint|valid|verif|dry|local|build|prepare|pre-?push|note|changelog|install|policy|report|status|config|guard|diff|mock|smoke|audit/i;
+var TEST_DIRECTORY = /(?:^|\/)(?:tests?|specs?|__tests__|e2e|fixtures)\//;
+var READS = /^(?:-h|(?:--)?(?:help|version|check|verify|validate|lint|test|list|print|show|status|plan|build|prepare|notes?)|get)(?:$|[-_=])/;
+var nameOf = (word) => word.slice(word.lastIndexOf("/") + 1);
+var plainWords = (words) => words.filter((word) => !word.startsWith("-") && !/^\w+=/.test(word));
+var nameSends = (name, release) => SENDS_AND.test(name) || (SENDING_NAME.test(name) || release && RELEASE_NAME.test(name)) && !STAYS.test(name);
+var fileSends = (path, args) => !/\s/.test(path) && !TEST_DIRECTORY.test(path) && !READS.test(args[0] ?? "") && (nameSends(nameOf(path), false) || RELEASE_FILE.test(nameOf(path)));
+var ALWAYS = /^(?:semantic-release|release-it|release-please|gh-pages|ghp-import|surge|ansible-playbook|sftp|ftp|lftp|sendmail|dput|opam-publish)$/;
+var SENDS = {
+  npm: /^(?:(?:stage )?publish|unpublish|deprecate|dist-tag (?:add|rm)|owner (?:add|rm)|access (?:grant|revoke|set))\b/,
+  twine: /^upload\b/,
+  poetry: /^publish\b/,
+  uv: /^publish\b/,
+  flit: /^publish\b/,
+  hatch: /^publish\b/,
+  pdm: /^publish\b/,
+  rye: /^publish\b/,
+  cargo: /^(?:publish|yank|(?:ws|workspaces) publish)\b/,
+  gem: /^(?:push|yank)\b/,
+  rake: /^release\b/,
+  changeset: /^publish\b/,
+  lerna: /^(?:publish|version)\b/,
+  nx: /^release\b/,
+  jsr: /^publish\b/,
+  deno: /^(?:publish|deploy)\b/,
+  dotnet: /^nuget (?:push|delete)\b/,
+  nuget: /^(?:push|delete)\b/,
+  choco: /^push\b/,
+  conan: /^upload\b/,
+  luarocks: /^upload\b/,
+  mix: /^hex\.publish\b/,
+  dart: /^pub publish\b/,
+  flutter: /^pub publish\b/,
+  cabal: /^upload\b/,
+  pod: /^(?:trunk|repo) push\b/,
+  lein: /^deploy\b/,
+  mvn: /(?:^|[\s:])(?:deploy|perform|site-deploy)\b/,
+  mvnw: /(?:^|[\s:])(?:deploy|perform|site-deploy)\b/,
+  sbt: /\b(?:publish(?!Local|M2)\w*|sonatype\w*|ci-release)\b/,
+  vsce: /^(?:un)?publish\b/,
+  ovsx: /^publish\b/,
+  "web-ext": /^sign\b/,
+  snapcraft: /^(?:push|upload|release|promote)\b/,
+  "copr-cli": /^build/,
+  anaconda: /^upload\b/,
+  hf: /^upload\b/,
+  "huggingface-cli": /^upload\b/,
+  goreleaser: /^(?:release|publish|continue)\b/,
+  "python-semantic-release": /^(?:publish|version)\b/,
+  xcrun: /^(?:altool|notarytool)\b/,
+  eas: /^(?:submit|update)\b/,
+  fastlane: /\b(?:release|deploy|beta|upload\w*|supply|pilot|deliver)\b/,
+  docker: /^(?:(?:image |manifest )?push|compose (?:\S+ )?push|buildx imagetools create|stack deploy|service update)\b/,
+  podman: /^(?:image |manifest )?push\b/,
+  buildah: /^push\b/,
+  crane: /^(?:push|copy|cp|tag|append|mutate)\b/,
+  oras: /^(?:push|copy|cp|attach)\b/,
+  skopeo: /^(?:copy|sync|delete)\b/,
+  cosign: /^(?:sign|attest|attach|upload)\b/,
+  "docker-compose": /^(?:\S+ )?push\b/,
+  helm: /^(?:push|install|upgrade|uninstall|rollback)\b/,
+  helmfile: /^(?:apply|sync|destroy)\b/,
+  kubectl: /\b(?:apply|create|delete|replace|patch|scale|rollout restart|set image)\b/,
+  oc: /\b(?:apply|create|delete|replace|patch|start-build|new-app)\b/,
+  argocd: /\bsync\b/,
+  terraform: /^(?:apply|destroy)\b/,
+  tofu: /^(?:apply|destroy)\b/,
+  terragrunt: /\b(?:apply|destroy)\b/,
+  pulumi: /^(?:up|destroy)\b/,
+  cdk: /^(?:deploy|destroy|bootstrap)\b/,
+  cdktf: /^(?:deploy|destroy)\b/,
+  sam: /^(?:deploy|delete|sync|publish)\b/,
+  serverless: /^(?:deploy|remove)\b/,
+  sls: /^(?:deploy|remove)\b/,
+  sst: /^(?:deploy|remove)\b/,
+  aws: /^(?:\S+ )+(?:create|update|put|delete|deploy|publish|start|run|invoke|send|upload|terminate|stop|modify)(?:-[\w-]+)?(?: |$)|^s3 (?:rm|mb|rb)\b/,
+  gcloud: /\b(?:deploy|submit|create|update|delete|publish|upload|import)\b/,
+  az: /\b(?:deploy|create|update|delete|upload|upload-batch|publish)\b/,
+  vercel: /^(?:deploy|promote|rollback|rolling-release|alias)\b|^$/,
+  netlify: /^deploy\b/,
+  wrangler: /^(?:deploy|publish|(?:pages|versions) deploy|r2 object put|secret put)\b/,
+  firebase: /^(?:deploy|hosting:\S+|appdistribution:\S+)/,
+  flyctl: /^deploy\b/,
+  fly: /^deploy\b/,
+  heroku: /^container:(?:push|release)/,
+  railway: /^(?:up|deploy|redeploy)\b/,
+  eb: /^deploy\b/,
+  doctl: /\bcreate-deployment\b/,
+  cf: /^push\b/,
+  kamal: /^(?:deploy|redeploy|setup)\b/,
+  ng: /^deploy\b/,
+  clasp: /^(?:push|deploy)\b/,
+  modal: /^deploy\b/,
+  mkdocs: /^gh-deploy\b/,
+  quarto: /^publish\b/,
+  gh: /^(?:release (?:create|upload|edit|delete|delete-asset)|(?:pr|issue) (?:create|comment|edit|close|merge|review|reopen|ready|delete|lock)|workflow (?:run|enable|disable)|run (?:rerun|cancel|delete)|repo (?:create|sync|edit|delete|fork|rename|archive)|gist (?:create|edit|delete)|label (?:create|edit|delete|clone)|(?:secret|variable) (?:set|delete)|(?:actions-)?cache delete)\b/,
+  glab: /^(?:release|mr|issue) (?:create|upload|update|note|merge)\b/
+};
+var LOCAL_ADDRESS = /(?:^|\/\/|@)(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\]|host\.docker\.internal)(?=[:/]|$)|^https?:\/\/[\w-]+(?=[:/]|$)/;
+var LOCAL_IN_TEXT = /\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b|--resolve\b/;
+var REMOTE_FILE = /^(?:s3|gs|rsync|ssh|sftp):\/\/|^(?![./])[^/\s]+:/;
+function withoutValued(args, valued) {
+  return plainWords(args.filter((_, i) => !valued.test(args[i - 1] ?? "")));
+}
+function gitVerb(args) {
+  let i = 0;
+  while (args[i]?.startsWith("-"))
+    i += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)$/.test(args[i]) ? 2 : 1;
+  return args.slice(i);
+}
+function gitSends(args) {
+  const [verb, ...rest] = gitVerb(args);
+  const plain = withoutValued(rest, /^(?:-o|--push-option|--repo|--receive-pack)$/);
+  if (verb === "push")
+    return !/^(?:\.{0,2}\/|file:\/\/)/.test(plain[0] ?? "");
+  return verb === "send-email" || verb === "svn" && plain[0] === "dcommit" || /^(?:subtree|lfs|flow)$/.test(verb ?? "") && plain.some((word) => /^(?:push|publish)$/.test(word));
+}
+function requestSends(program, args) {
+  const addresses = args.filter((word) => /^https?:\/\//.test(word));
+  if (addresses.length > 0 ? addresses.every((word) => LOCAL_ADDRESS.test(word)) : args.some((word) => LOCAL_ADDRESS.test(word)))
+    return false;
+  const method = (args.map((word, i) => /^(?:-X|--request=|--method=)(\w+)$/.exec(word)?.[1] ?? (/^(?:-\w*X|--request|--method)$/.test(args[i - 1] ?? "") ? word : "")).findLast((word) => word !== "") ?? "").toUpperCase();
+  if (method !== "")
+    return !/^(?:GET|HEAD|OPTIONS)$/.test(method);
+  if (program === "wget")
+    return args.some((word) => /^--(?:post|body)-(?:data|file)/.test(word));
+  return args.some((word) => /^(?:-[a-zA-Z]*[dFT]|--(?:data(?:-\w+)*|json|form(?:-string)?|upload-file)(?:=.*)?)$|^-[dFT]./.test(word)) && !args.some((word) => /^(?:-\w*G|--get)$/.test(word));
+}
+function ghSends(args) {
+  if (args[0] !== "api")
+    return SENDS.gh.test(withoutValued(args, /^(?:-R|--repo)$/).join(" "));
+  if (args.includes("graphql"))
+    return args.some((word) => /\bmutation\b/.test(word));
+  const method = args.map((word, i) => /^(?:-X|--method=)(\w+)$/.exec(word)?.[1] ?? (/^(?:-X|--method)$/.test(args[i - 1] ?? "") ? word : "")).find((word) => word !== "");
+  return method === undefined ? args.some((word) => /^(?:-f|-F|--field|--raw-field|--input)/.test(word)) : !/^(?:GET|HEAD)$/i.test(method);
+}
+var AWS_BARE_OPTION = /^--(?:no-[\w-]+|dryrun|quiet|follow-symlinks|only-show-errors|progress-multiline|ignore-glacier-warnings|force-glacier-transfer|recursive|size-only|exact-timestamps|delete|validate-same-s3-paths|debug|cli-auto-prompt|help)$/;
+function awsSides(args) {
+  const sides = [];
+  for (let i = 0;i < args.length; i++) {
+    const word = args[i];
+    if (word === "-" || !word.startsWith("-"))
+      sides.push(word);
+    else if (/^--sse(?:-c|-c-copy-source)?$/.test(word))
+      i += /^(?:AES256|aws:kms(?::dsse)?)$/.test(args[i + 1] ?? "") ? 1 : 0;
+    else if (word.startsWith("--") && !word.includes("=") && !AWS_BARE_OPTION.test(word))
+      i++;
+  }
+  return sides.slice(0, 2);
+}
+function copySends(args, bucket, sides = withoutValued(args, /^(?:-e|-i|-o|-P|-F|--exclude|--include|--rsh|--profile|--region|--acl|--cache-control)$/).slice(-2)) {
+  const [source = "", target = ""] = sides;
+  if (bucket && target.startsWith("$"))
+    return !source.startsWith("$") && !REMOTE_FILE.test(source);
+  return REMOTE_FILE.test(target) && !LOCAL_ADDRESS.test(target);
+}
+function packageManagerSends(program, args, depth) {
+  const all = withoutValued(args, program === "pnpm" ? /^(?:-F|-C|--filter|--dir|--registry|--tag|--access|--otp)$/ : /^(?:-w|--workspace|--prefix|--cwd|--registry|--tag|--access|--otp)$/);
+  const berry = all[0] === "workspaces" ? all.findIndex((word) => word === "npm" || word === "run") : -1;
+  const words = all[0] === "workspace" ? all.slice(2) : berry > 0 ? all.slice(berry) : all;
+  const [verb = "", next = ""] = words;
+  if (SENDS.npm.test(words.join(" ")) || verb === "npm" && next === "publish")
+    return program !== "bun" || verb === "publish";
+  if (/^(?:exec|x|dlx)$/.test(verb))
+    return words.length > 1 && commandSends(words.slice(1), depth + 1);
+  const task = /^(?:run|run-script)$/.test(verb) ? words.slice(1) : program === "npm" ? [] : words;
+  if (task[0] === undefined || /^(?:test|t|install|i|ci|add|remove|create|view|info|pack|why|list|audit|cache|config|set|init|link|build)$/.test(task[0]))
+    return false;
+  return task[0].includes("/") || /\.[cm]?[jt]sx?$/.test(task[0]) ? fileSends(task[0], task.slice(1)) : nameSends(task[0], true) || commandSends(task, depth + 1);
+}
+function programSends(words, depth, sure) {
+  const path = words[0];
+  const program = nameOf(path).replace(/(?<=.)@[^@]*$/, "");
+  const args = program === "cargo" && words[1]?.startsWith("+") ? words.slice(2) : words.slice(1);
+  if (args.some((word) => DRY_RUN.test(word) || word === "-n" && SHORT_DRY_RUN.test(program)))
+    return false;
+  const installed = !path.includes("/") || /^(?:\/|~|\$)|(?:^|\/)(?:node_modules\/\.bin|venv\/bin)\//.test(path);
+  if (sure && installed && ALWAYS.test(program))
+    return true;
+  if (program === "git")
+    return gitSends(args);
+  if (program === "gh")
+    return ghSends(args);
+  if (/^(?:curl|wget)$/.test(program))
+    return requestSends(program, args);
+  if (/^(?:rsync|scp)$/.test(program))
+    return copySends(args, false);
+  if (program === "ssh")
+    return !args.some((word) => /^-V$|^git@(?:github|gitlab)\.com$/.test(word) || LOCAL_ADDRESS.test(word));
+  if (args.some((word) => LOCAL_ADDRESS.test(word.replace(/^--[\w-]+=/, ""))))
+    return false;
+  const plain = plainWords(args);
+  if (/^(?:aws|gsutil)$/.test(program) || program === "gcloud" && plain[0] === "storage") {
+    const copy = args.findIndex((word) => /^(?:cp|sync|mv|rsync)$/.test(word));
+    const rest = args.slice(copy + 1);
+    if (copy >= 0)
+      return copySends(rest, true, program === "aws" ? awsSides(rest) : undefined);
+  }
+  if (/^(?:docker|podman|buildctl)$/.test(program) && args.some((word) => /^--push(?:=true)?$|\btype=registry\b|\bpush=true\b/.test(word)))
+    return true;
+  if (args.some((word, i) => /^--publish=(?:always|onTag|onTagOrDraft)$/.test(word) || /^(?:--publish|-p)$/.test(args[i - 1] ?? "") && /^(?:always|onTag|onTagOrDraft)$/.test(word)))
+    return true;
+  if (/^gradlew?$/.test(program))
+    return plain.some((task) => /(?:^|:)(?:publish|upload|release|deploy|closeAndRelease|appDistributionUpload)/i.test(task) && !/local|test|check|build|notes|dependenc|releaseUnit/i.test(task));
+  if (PACKAGE_MANAGER.test(program))
+    return packageManagerSends(program, args, depth);
+  if (/^python(?:3(?:\.\d+)?)?$/.test(program)) {
+    if (args[0] === "-m")
+      return args[1] !== undefined && programSends(args.slice(1), depth, true);
+    if (nameOf(args[0] ?? "") === "setup.py" && args.some((word) => word === "upload" || word === "register"))
+      return true;
+  }
+  if (Object.hasOwn(SENDS, program) && SENDS[program].test(plain.join(" ")))
+    return true;
+  if (program === "cargo" && /^(?:release|smart-release)$/.test(plain[0] ?? ""))
+    return args.some((word) => /^(?:-x|-e|--execute)$/.test(word));
+  if ((path.includes("/") || /\.(?:sh|bash|py|rb|pl|[cm]?[jt]s|ps1)$/.test(program)) && !STARTS.test(program) && fileSends(path, args))
+    return true;
+  const readsOnly = args.some((word) => SHELL.test(program) && /^-[a-z]*n[a-z]*$/.test(word) || word === "--check" || word === "--test");
+  if (RUNS_FILE.test(program) && !readsOnly) {
+    const at = args.findIndex((word) => !word.startsWith("-") && !(program === "deno" && word === "run") && !(SHELL.test(program) && word === "pipefail"));
+    if (at >= 0 && /[./]/.test(args[at]) && fileSends(args[at], args.slice(at + 1)))
+      return true;
+  }
+  return RUNS_TASKS.test(program) && plain.some((task) => nameSends(task, program === "rake"));
+}
+var MAX_DEPTH = 4;
+var MAX_WORDS = 120;
+var INSTALLS = /^(?:install|add|i|remove|uninstall|update|upgrade)$/;
+function commandSends(command, depth) {
+  const words = command.slice(0, MAX_WORDS);
+  const program = nameOf(words[0]);
+  if (depth > MAX_DEPTH)
+    return false;
+  if (program === "find") {
+    const at = words.findIndex((word) => /^-(?:exec|execdir|ok)$/.test(word));
+    return at >= 0 && words[at + 1] !== undefined && commandSends(words.slice(at + 1), depth + 1);
+  }
+  if (ONLY_TEXT.test(program))
+    return false;
+  if (programSends(words, depth, true))
+    return true;
+  if (STARTS.test(program) && !PACKAGE_MANAGER.test(program)) {
+    const installs = words.findIndex((word) => INSTALLS.test(word));
+    const started = installs < 0 ? words : words.slice(0, installs);
+    const first = started.findIndex((word, i) => i > 0 && !STARTS_WITH.test(word));
+    if (first > 0 && commandSends(words.slice(first), depth + 1))
+      return true;
+    if (first > 0 && started.some((word, i) => i > first && (word === "git" || PACKAGE_MANAGER.test(word) || Object.hasOwn(SENDS, nameOf(word))) && programSends(words.slice(i), depth, false)))
+      return true;
+  }
+  return RUNS_TEXT.test(program) && words.slice(1).some((word) => /\s/.test(word) && textSends(word, {}, depth + 1).sends);
+}
+var TESTS = /(?<!la|at|con)test|spec\b|jest|mocha|\b[tn]ox\b|cypress|playwright|e2e|check\b|lint|clippy|mypy|\btsc\b|verify\b/i;
+var CARRIES = /^(?:git|cd|export|set|exit|cat|ls|cp|mv|rm|ln|touch|chmod|mkdir|tar|zip|unzip|date|sleep|docker|podman|aws|gcloud|az|gh|curl|wget|ssh|ssh-keyscan|ssh-add|scp|rsync|sha256sum|shasum|gpg|tee)$/;
+var isTest = (words) => !ONLY_TEXT.test(nameOf(words[0])) && !CARRIES.test(nameOf(words[0])) && !isInstallCommand(words) && TESTS.test(words.slice(0, 5).join(" "));
+var testsToo = (words) => RUNS_TEXT.test(nameOf(words[0])) || RUNS_TASKS.test(nameOf(words[0])) || /^(?:gradlew?|mvnw?|sbt)$/.test(nameOf(words[0])) ? isTest(plainWords(words)) : words.some((word) => SENDS_AND.test(word) && TESTS.test(word));
+function shellDocuments(text) {
+  const documents = [];
+  const lines = text.split(`
+`);
+  for (let i = 0;i < lines.length; i++) {
+    const at = lines[i].indexOf("<<");
+    const name = at < 0 ? undefined : /^<<-?[ \t]*["'\\]?(\w+)/.exec(lines[i].slice(at, at + 200))?.[1];
+    if (name === undefined)
+      continue;
+    const start = i + 1;
+    while (++i < lines.length && lines[i].trim() !== name)
+      ;
+    if (/(?:^|[\s;|&(])(?:ba|z|da)?sh(?:\s|$)/.test(lines[start - 1].slice(0, at)))
+      documents.push(lines.slice(start, i).join(`
+`));
+  }
+  return documents;
+}
+var VARIABLE = /\$(?:\{(\w+)\}|(\w+))/g;
+function filledCommands(text, env) {
+  const value = (word) => word.includes("$") ? word.replace(VARIABLE, (all, braced, bare) => env[braced ?? bare] ?? all) : word;
+  return shellCommands(text).map((words) => {
+    const known = words.map(value);
+    return known[0] === words[0] ? known : [...known[0].trim().split(/\s+/), ...known.slice(1)];
+  });
+}
+function textSends(text, env, depth) {
+  if (depth > MAX_DEPTH)
+    return { sends: false, tests: false };
+  const commands = filledCommands(text, env);
+  const here = LOCAL_IN_TEXT.test(text);
+  const isRequest = (words) => /^(?:curl|wget)$/.test(nameOf(words[0]));
+  const sending = commands.filter((words) => words[0] !== "" && commandSends(words, depth) && !(here && isRequest(words) && !words.some((word) => /^https?:\/\/[\w-]+\./.test(word))));
+  const sent = new Set(sending);
+  const tests = commands.some((words) => words[0] !== "" && (sent.has(words) ? testsToo(words) : isTest(words)));
+  const sends = sending.some((words) => !(tests && isRequest(words))) || shellDocuments(text).some((document) => textSends(document, env, depth + 1).sends);
+  return { sends, tests };
+}
+var MAX_CHARS = 72 * 1024;
+function deliveryOf(run, env) {
+  if (run.length > MAX_CHARS)
+    return "none";
+  const { sends, tests } = textSends(run, env, 0);
+  return !sends ? "none" : tests ? "with-tests" : "only";
+}
+var runsTests = (run, env) => filledCommands(run, env).some(isTest);
+var onlyCarries = (run, env) => filledCommands(run, env).every((words) => /^(?:echo|printf|true|:)$/.test(words[0]) || CARRIES.test(words[0]) && !(words[0] === "git" && /^(?:diff|status|fsck)$/.test(gitVerb(words.slice(1))[0] ?? "")) && !(words[0] === "docker" && /^(?:build|buildx|run|compose)$/.test(words[1] ?? "")) || isInstallCommand(words));
+function pushedRefs(run) {
+  return shellCommands(run).flatMap((words) => {
+    const [verb, ...rest] = words[0] === "git" ? gitVerb(words.slice(1)) : [];
+    if (verb !== "push" || rest.some((word) => /^(?:-d|--delete|--mirror|--prune)$/.test(word)))
+      return [];
+    return withoutValued(rest, /^(?:-o|--push-option|--repo|--receive-pack)$/).slice(1).flatMap((ref) => {
+      const name = refName(ref.replace(/^\+/, "").replace(/^[^:]+:/, ""));
+      return /^[\w./-]+$/.test(name) && name !== "HEAD" ? [name] : [];
+    });
+  });
+}
+var refName = (ref) => ref.replace(/^refs\/(?:heads|tags)\//, "");
+var SENDING_ACTION = /(?:^|[^a-z])(?:deploy|publish|releaser?|gh-pages|push|git-auto-commit|create-pull-request|wrangler-action|vercel-action|scp-action|ssh-action)(?:$|[^a-z])|^changesets\/action$/i;
+var READING_ACTION = /(?:^|[^a-z])(?:get|latest|fetch|download(?:er)?|find|check|read|list|info|wait|notes?|version|setup|install|test|verify|validate|lint)(?:$|[^a-z])/i;
+function actionSends(uses, push) {
+  const action = uses.split("@")[0];
+  if (action.endsWith("/build-push-action"))
+    return push !== undefined && !/^(?:false)?$/i.test(push.trim());
+  return SENDING_ACTION.test(action) && !READING_ACTION.test(action.slice(action.indexOf("/") + 1));
+}
+
 // runner/src/expression.ts
 class ExpressionError extends Error {
 }
@@ -424,7 +953,7 @@ var referencesSecrets = (text) => {
   }
   return false;
 };
-var stringify = (value) => value instanceof UnknownName ? value.standsFor : value === null || value === UNKNOWN ? "" : String(value);
+var stringify = (value) => value instanceof UnknownName ? value.standsFor : value === null || value === UNKNOWN ? "" : typeof value === "number" ? numberText(value) : String(value);
 function tokenize(source) {
   const tokens = [];
   for (let i = 0;i < source.length; ) {
@@ -558,7 +1087,19 @@ class ExpressionParser {
   }
 }
 var truthy = (value) => !(value === null || value === false || value === "" || value === 0 || Number.isNaN(value));
-var looseText = (value) => (value === null ? "" : String(value)).toLowerCase();
+var looseText = (value) => (value === null ? "" : typeof value === "number" ? numberText(value) : String(value)).toLowerCase();
+function numberText(value) {
+  if (!Number.isFinite(value))
+    return String(value);
+  if (Object.is(value, -0))
+    return "-0";
+  const [digits, power] = value.toExponential(14).split("e");
+  const exponent = Number(power);
+  const short = (text) => text.includes(".") ? text.replace(/\.?0+$/, "") : text;
+  if (exponent > -5 && exponent < 15)
+    return short(value.toPrecision(15));
+  return `${short(digits)}E${exponent < 0 ? "-" : "+"}${String(Math.abs(exponent)).padStart(2, "0")}`;
+}
 function parseNumber(value) {
   const text = value.trim();
   if (text === "")
@@ -628,7 +1169,7 @@ function comparedWithHit(node, lookup) {
   const isHit = ([value, other]) => {
     if (value.kind !== "context" || other.kind !== "literal" || String(other.value).toLowerCase() !== "true")
       return false;
-    const path = value.path.map((part) => typeof part === "string" ? part : part.kind === "literal" ? String(part.value) : "");
+    const path = value.path.map((part) => typeof part === "string" ? part : part.kind === "literal" ? stringify(part.value) : "");
     return lookup(path) === NO_HIT;
   };
   return isHit([node.left, node.right]) || isHit([node.right, node.left]) ? node.op === "!=" : null;
@@ -644,7 +1185,7 @@ function run(node, lookup) {
         const resolved = typeof part === "string" ? part : run(part, lookup);
         if (resolved === UNKNOWN || resolved === null || resolved instanceof UnknownName)
           return UNKNOWN;
-        path.push(String(resolved));
+        path.push(stringify(resolved));
       }
       const value = lookup(path);
       return value === NO_HIT ? UNKNOWN : value;
@@ -699,7 +1240,7 @@ function tagValue(value) {
   if (typeof value === "boolean")
     return value ? "B:1" : "B:0";
   if (typeof value === "number")
-    return `N:${String(value)}`;
+    return `N:${Number.isNaN(value) ? "nan" : String(value)}|${numberText(value)}`;
   return `S:${value}`;
 }
 
@@ -740,7 +1281,7 @@ class RuntimeCompiler {
           const resolved = this.compile(part);
           if (resolved === UNKNOWN || isRuntimeVar(resolved) || resolved === null)
             return UNKNOWN;
-          path.push(String(resolved));
+          path.push(stringify(resolved));
         }
         const value = this.lookup(path);
         if (!isRuntimeReference(value))
@@ -845,7 +1386,7 @@ function runtimeCondition(value, lookup) {
 // runner/src/yaml.ts
 class YamlError extends Error {
 }
-var MAX_DEPTH = 64;
+var MAX_DEPTH2 = 64;
 var ESCAPES = { "0": "\x00", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: `
 `, v: "\v", f: "\f", r: "\r", e: "\x1B", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\x85", _: "\xA0", L: "\u2028", P: "\u2029" };
 var HEX_ESCAPES = { x: 2, u: 4, U: 8 };
@@ -854,6 +1395,19 @@ var leadingSpaces = (raw) => raw.length - raw.replace(/^ +/, "").length;
 var isBlank = (raw) => raw.trim() === "";
 var isCommentOnly = (raw) => raw.trimStart().startsWith("#");
 var isSeqLine = (text) => text === "-" || text.startsWith("- ") || text.startsWith("-\t");
+var FLOAT = /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/;
+function plainNumber(text) {
+  if (/^\+?\.(?:inf|Inf|INF)$/.test(text))
+    return Number.POSITIVE_INFINITY;
+  if (/^-\.(?:inf|Inf|INF)$/.test(text))
+    return Number.NEGATIVE_INFINITY;
+  if (/^\.(?:nan|NaN|NAN)$/.test(text))
+    return Number.NaN;
+  if (!FLOAT.test(text) && !/^0(?:x[0-9a-fA-F]+|o[0-7]+)$/.test(text))
+    return null;
+  const value = parseNumber(text.replace(/^0x0+(?=.)/, "0x"));
+  return Number.isNaN(value) ? null : value;
+}
 var resolvePlain = (text) => {
   if (text === "" || text === "~" || /^(null|Null|NULL)$/.test(text))
     return null;
@@ -861,7 +1415,8 @@ var resolvePlain = (text) => {
     return true;
   if (/^(false|False|FALSE)$/.test(text))
     return false;
-  return text;
+  const number = plainNumber(text);
+  return number === null ? text : number;
 };
 var stripComment = (text) => {
   const hash = /(^|\s)#/.exec(text);
@@ -1054,7 +1609,7 @@ class Parser {
     return next && next.indent > parentIndent ? this.parseNodeAt(next.indent, parentIndent) : null;
   }
   parseNodeAt(indent, parentIndent) {
-    if (++this.depth > MAX_DEPTH)
+    if (++this.depth > MAX_DEPTH2)
       this.fail("nesting is too deep");
     try {
       const line = this.peek();
@@ -1441,7 +1996,7 @@ class FlowParser {
     this.skip();
     const ch = this.text[this.pos];
     if (ch === "[" || ch === "{") {
-      if (++this.depth > MAX_DEPTH)
+      if (++this.depth > MAX_DEPTH2)
         this.fail("nesting is too deep");
       const result = ch === "[" ? this.sequence() : this.mapping();
       this.depth--;
@@ -1484,7 +2039,7 @@ class FlowParser {
     const text = this.text.slice(start, this.pos).trim();
     if (/^[&*!%@`]/.test(text))
       this.fail("anchors, aliases and tags are not supported");
-    return resolvePlain(text);
+    return asKey ? text : resolvePlain(text);
   }
   sequence() {
     const items = [];
@@ -1543,7 +2098,8 @@ function parseYaml(text) {
   return new Parser(text).parseDocument();
 }
 var asObj = (value) => value !== null && value !== undefined && typeof value === "object" && !Array.isArray(value) ? value : null;
-var asText = (value) => typeof value === "string" ? value : typeof value === "boolean" ? String(value) : null;
+var scalarText = (value) => typeof value === "string" ? value : typeof value === "number" ? numberText(value) : null;
+var asText = (value) => typeof value === "boolean" ? String(value) : scalarText(value);
 
 // runner/src/local-action.ts
 var PROVIDED = new Set("GITHUB_ACTION_PATH GITHUB_ENV GITHUB_EVENT_NAME GITHUB_OUTPUT GITHUB_PATH GITHUB_REPOSITORY GITHUB_SHA GITHUB_STEP_SUMMARY GITHUB_WORKSPACE RUNNER_ARCH RUNNER_NAME RUNNER_OS RUNNER_TEMP".split(" "));
@@ -1580,7 +2136,7 @@ var MAX_LISTED_BYTES = 1500;
 var MAX_NAME = 100;
 var MAX_TESTS = 1e6;
 var EVENTS = ["push", "pull_request"];
-var oneLine = (text) => Array.from(text.replace(/[\s\p{C}]+/gu, " ").trim()).slice(0, MAX_NAME).join("");
+var clipScopeName = (text) => Array.from(text.replace(/[\s\p{C}]+/gu, " ").trim()).slice(0, MAX_NAME).join("");
 function starts(on) {
   if (typeof on === "string")
     return EVENTS.includes(on);
@@ -1602,16 +2158,15 @@ function starts(on) {
     return true;
   return names.some((name) => /^[^*?+![\]]+$/.test(name)) ? "maybe" : false;
 }
-function jobRuns(id, job, repository) {
-  const combos = matrixCombinations(job);
+function jobRuns(id, job, repository, budget) {
+  const plan = matrixPlan(job, budget);
+  const { combos, shown } = plan.kind === "ok" ? plan : { combos: [{}], shown: [{}] };
   const matrix = asObj(job.strategy)?.matrix;
   const axes = asObj(matrix);
-  const more = typeof matrix === "string" || Object.values(axes ?? {}).some((value) => typeof value === "string") || job.uses !== undefined;
+  const more = plan.kind !== "ok" || scalarText(matrix) !== null || Object.values(axes ?? {}).some((value) => scalarText(value) !== null) || job.uses !== undefined;
   const lookup = (combo, event) => (path) => {
-    if (path[0] === "matrix" && path.length === 2) {
-      const value = combo[path[1]];
-      return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : UNKNOWN;
-    }
+    if (path[0] === "matrix")
+      return matrixValue(combo, path.slice(1)) ?? UNKNOWN;
     if (path[0] === "github" && path[1] === "event_name")
       return event;
     if (path[0] === "github" && path[1] === "repository")
@@ -1619,28 +2174,29 @@ function jobRuns(id, job, repository) {
     return UNKNOWN;
   };
   const guard = asText(job.if);
-  const runs = (combos ?? [{}]).flatMap((combo) => {
+  const runs = combos.flatMap((combo, index) => {
     if (guard !== null && EVENTS.every((event) => condition(guard, lookup(combo, event)) === false))
       return [];
-    return [{ combo, name: jobName(id, job, combo, lookup(combo, "push")) }];
+    return [{ index, name: jobName(id, job, shown[index] ?? combo, lookup(combo, "push")) }];
   });
-  return { runs, more };
+  return { runs, first: runnableCombos(combos)[0], more };
 }
 function jobName(id, job, combo, lookup) {
   const name = asText(job.name);
   if (name?.includes("${{")) {
     try {
-      return oneLine(interpolate(name, lookup)) || oneLine(id);
+      return clipScopeName(interpolate(name, lookup)) || clipScopeName(id);
     } catch {
-      return oneLine(name);
+      return clipScopeName(name);
     }
   }
   const values = Object.values(combo).flatMap((value) => asText(value) === null ? [] : [asText(value)]);
-  return oneLine(`${oneLine(name ?? "") || id}${values.length > 0 ? ` (${values.join(", ")})` : ""}`);
+  return clipScopeName(`${clipScopeName(name ?? "") || id}${values.length > 0 ? ` (${values.join(", ")})` : ""}`);
 }
 function runScope(sources, picked, repository, own, unread = false) {
   let ran = own;
   let more = unread;
+  const budget = matrixBudget();
   const notRun = [];
   for (const source of [...sources].sort((a, b) => a.path.localeCompare(b.path))) {
     let workflow;
@@ -1661,11 +2217,10 @@ function runScope(sources, picked, repository, own, unread = false) {
       const job = asObj(value);
       if (!job)
         continue;
-      const found = jobRuns(id, job, repository);
+      const found = jobRuns(id, job, repository, budget);
       more ||= found.more;
-      const first = isPicked(id) ? JSON.stringify(firstMatrix(job)) : null;
-      for (const { combo, name } of found.runs) {
-        if (JSON.stringify(combo) === first)
+      for (const { index, name } of found.runs) {
+        if (isPicked(id) && index === (picked?.combo ?? found.first))
           ran = name;
         else
           notRun.push(name);
@@ -1710,6 +2265,7 @@ function countTests(raw) {
   const totals = SUMMARIES.map(() => 0);
   let goTests = 0;
   let goPackages = 0;
+  let goListed = false;
   let tapPlan = false;
   let tapTests = 0;
   for (const rawLine of raw.split(/[\r\n]/)) {
@@ -1726,165 +2282,19 @@ function countTests(raw) {
     });
     if (/^--- (?:PASS|FAIL): /.test(line))
       goTests++;
-    if (/^(?:ok|FAIL)\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(line) && !line.includes("[no tests to run]"))
-      goPackages++;
+    if (/^(?:Test|Benchmark|Example|Fuzz)(?!\p{Ll})[\p{L}\p{Nd}_]*$/u.test(text))
+      goListed = true;
+    if (/^(?:ok|FAIL)\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(line)) {
+      if (!(goListed && line.startsWith("ok")) && !line.includes("[no tests to run]"))
+        goPackages++;
+      goListed = false;
+    }
     if (/^\d+\.\.\d+/.test(text))
       tapPlan = true;
     if (/^(?:not )?ok \d+\b/.test(text) && !/# skip/i.test(text))
       tapTests++;
   }
   return Math.min(MAX_TESTS, Math.max(goTests, goPackages, tapPlan ? tapTests : 0, ...totals));
-}
-
-// runner/src/shell-words.ts
-var KEYWORD = /^(?:then|do|else|elif|if|while|until|time|!|\{|\})$/;
-var ASSIGNMENT = /^[A-Za-z_]\w*\+?=/;
-function shellCommands(script) {
-  const commands = [];
-  const frames = [{ close: "", words: [], word: null, quoted: false }];
-  let documents = [];
-  const endWord = (frame) => {
-    if (frame.word !== null && !(frame.words.length === 0 && (KEYWORD.test(frame.word) || ASSIGNMENT.test(frame.word))))
-      frame.words.push(frame.word);
-    frame.word = null;
-  };
-  const endCommand = (frame) => {
-    endWord(frame);
-    if (frame.words.length > 0)
-      commands.push(frame.words);
-    frame.words = [];
-  };
-  let i = 0;
-  while (i < script.length) {
-    const frame = frames.at(-1);
-    const ch = script[i];
-    const add = (text) => void (frame.word = (frame.word ?? "") + text);
-    if (ch === "\\") {
-      if (script[i + 1] !== `
-`)
-        add(script[i + 1] ?? "");
-      i += 2;
-    } else if (script.startsWith("$((", i)) {
-      const end = script.indexOf("))", i);
-      add("$");
-      i = end < 0 ? script.length : end + 2;
-    } else if (script.startsWith("$" + "{", i)) {
-      const close = script[i + 2] === "{" ? "}}" : "}";
-      const end = script.indexOf(close, i);
-      const next = end < 0 ? script.length : end + close.length;
-      add(script.slice(i, next));
-      i = next;
-    } else if (script.startsWith("$(", i) || ch === "`" && frame.close !== "`") {
-      add("$");
-      frames.push({ close: ch === "$" ? ")" : "`", words: [], word: null, quoted: false });
-      i += ch === "$" ? 2 : 1;
-    } else if (ch === '"') {
-      add("");
-      frame.quoted = !frame.quoted;
-      i++;
-    } else if (ch === frame.close && !frame.quoted) {
-      endCommand(frame);
-      frames.pop();
-      i++;
-    } else if (frame.quoted) {
-      add(ch);
-      i++;
-    } else if (ch === "'") {
-      const end = script.indexOf("'", i + 1);
-      add(script.slice(i + 1, end < 0 ? script.length : end));
-      i = end < 0 ? script.length : end + 1;
-    } else if (ch === "#" && frame.word === null) {
-      const end = script.indexOf(`
-`, i);
-      i = end < 0 ? script.length : end;
-    } else if (script.startsWith("<<<", i)) {
-      add("<<<");
-      endWord(frame);
-      i += 3;
-    } else if (script.startsWith("<<", i)) {
-      const [all, name] = /^<<-?[ \t]*([^\s;&|<>()]*)/.exec(script.slice(i, i + 200));
-      documents.push(name.replace(/["'\\]/g, ""));
-      i += all.length;
-    } else if (ch === `
-`) {
-      endCommand(frame);
-      i++;
-      for (const name of documents) {
-        while (i < script.length) {
-          const end = script.indexOf(`
-`, i);
-          const line = script.slice(i, end < 0 ? script.length : end);
-          i = end < 0 ? script.length : end + 1;
-          if (line.trim() === name)
-            break;
-        }
-      }
-      documents = [];
-    } else if (ch === "&" && (/[<>]$/.test(frame.word ?? "") || script[i + 1] === ">")) {
-      add(ch);
-      i++;
-    } else if (";&|()".includes(ch)) {
-      endCommand(frame);
-      if (ch === "(")
-        frames.push({ close: ")", words: [], word: null, quoted: false });
-      i++;
-    } else if (/\s/.test(ch)) {
-      endWord(frame);
-      i++;
-    } else {
-      add(ch);
-      i++;
-    }
-  }
-  while (frames.length > 0)
-    endCommand(frames.pop());
-  return commands;
-}
-var WRAPPER = /^(?:xargs|env|exec|nohup|timeout|nice|command)$/;
-var named = (word) => word.slice(word.lastIndexOf("/") + 1);
-function needsRealSudo(script, shell) {
-  return shellCommands(script).some((words) => {
-    const [command, ...rest] = words;
-    if (command === "sudo") {
-      const next = rest.find((word) => !/^-[EnHS]$/.test(word));
-      return shell === "sh" || next?.startsWith("-") === true;
-    }
-    if (command.endsWith("/sudo"))
-      return true;
-    if (WRAPPER.test(command)) {
-      if (command === "command" && /^-[vV]$/.test(rest[0] ?? ""))
-        return false;
-      return rest.find((word) => !/^(?:-.*|\d+\w?|\{\})$/.test(word) && !ASSIGNMENT.test(word)) === "sudo";
-    }
-    const inner = /^(?:ba|da)?sh$/.test(named(command)) ? rest[rest.findIndex((word) => /^-[a-z]*c$/.test(word)) + 1] : undefined;
-    return inner !== undefined && rest.some((word) => /^-[a-z]*c$/.test(word)) && needsRealSudo(inner, shell === "sh" || named(command) !== "bash" ? "sh" : "bash");
-  });
-}
-var INSTALLER = /^(?:apt-get|apt|dnf|microdnf|yum|brew|snap|choco|conda|mamba|pipx|pip3?|gem|cargo|go) install$|^apk add$/;
-var GLOBAL_INSTALLER = /^(?:npm|pnpm|bun) (?:install|i|add)$/;
-var BARE_OPTION = /^(?:-[yqgU]|-qq|-yq|-qy|-yqq|--(?:yes|assume-yes|quiet|global|upgrade|user|locked|force|no-cache|no-cache-dir|no-install-recommends|break-system-packages|cask))$|^--[\w-]+=/;
-function installedPrograms(script) {
-  return shellCommands(script).flatMap((command) => {
-    let words = command;
-    if (words[0] === "sudo")
-      words = words.slice(1 + words.slice(1).findIndex((word) => !/^-[EnHS]$/.test(word) && !ASSIGNMENT.test(word)));
-    if (/^python3?$/.test(words[0] ?? "") && words[1] === "-m")
-      words = words.slice(2);
-    const [tool, ...rest] = words;
-    const at = rest.findIndex((word) => !BARE_OPTION.test(word));
-    const verb = `${tool} ${rest[at]}`;
-    if (!INSTALLER.test(verb) && !(GLOBAL_INSTALLER.test(verb) && rest.some((word) => word === "-g" || word === "--global")))
-      return [];
-    const packages = rest.slice(at + 1).filter((word, i, all) => !/^-|[<>]/.test(word) && (i === 0 || BARE_OPTION.test(all[i - 1]) || !/^-|[<>]$/.test(all[i - 1])));
-    return packages.flatMap((word) => {
-      const name = word.replace(/(?:@|==|=).*$/, "");
-      if (tool === "go")
-        return /^[\w-]+\.[\w.-]+\//.test(name) ? [named(name)] : [];
-      if (name === "protobuf-compiler")
-        return ["protoc"];
-      return /^[\w.+-]+$/.test(name) && !name.startsWith(".") ? [name] : [];
-    });
-  });
 }
 
 // runner/src/run-gaps.ts
@@ -1902,6 +2312,14 @@ function setsUp(uses, run) {
   return program === undefined || action.startsWith("./") ? [] : [program];
 }
 var onlyDelivers = (text) => DELIVERS.test(text) && !BUILDS.test(text);
+var PREPARATION_COMMANDS = new Set(["echo", "printf", "true", ":", "mkdir"]);
+var MAX_PREPARATION_CHARS = 2000;
+var EXPANDS = /\$\{\{|\$[([]|`|<<|[<>]\(|\$\{[^}]*\?/;
+function isPreparation(script) {
+  if (script.length > MAX_PREPARATION_CHARS || EXPANDS.test(script))
+    return false;
+  return shellCommands(script).every((words) => PREPARATION_COMMANDS.has(words[0]) || words[0] === "git" && words[1] === "config" || isInstallCommand(words));
+}
 var MAX_LINE2 = 180;
 var MAX_LIST_BYTES = 800;
 var LAST_LINES = 60;
@@ -1946,16 +2364,21 @@ function failedStep(log, own) {
   const end = lines.findLastIndex((line) => /^\[openci\] step [\d.]+ failed \(exit \d+\)$/.test(line));
   if (end < 0)
     return null;
-  const step = /step ([\d.]+) /.exec(lines[end])[1];
+  const [, step = "", code] = /step ([\d.]+) failed \(exit (\d+)\)/.exec(lines[end]);
   const start = lines.findLastIndex((line, i) => i < end && line.startsWith(`[openci] step ${step}: `));
   if (start < 0 || lines.slice(end + 1).some((line) => line.startsWith("[openci] ")))
     return null;
   if (lines.some((line) => line.length > MAX_READ))
     return null;
-  return { step, output: lines.slice(start + 1, end).filter((line) => !line.startsWith(SETUP_LINE)), before: jobLines(lines.slice(0, start), own) };
+  return { step, code: Number(code), output: lines.slice(start + 1, end).filter((line) => !line.startsWith(SETUP_LINE)), before: jobLines(lines.slice(0, start), own) };
 }
 function missingProgram(lines) {
   return lines.flatMap((line) => MISSING_PROGRAM.flatMap((pattern) => pattern.exec(line.trim())?.[1] ?? []));
+}
+function missingRef(code, output) {
+  const last = code === 128 ? output.findLast((line) => line.trim() !== "")?.trim() ?? "" : "";
+  const found = /^fatal: (?:couldn't find remote ref (\S+)|Remote branch (\S+) not found in upstream \S+)$/.exec(last);
+  return found ? refName(found[1] ?? found[2]) : null;
 }
 function notTheCode(log, gaps) {
   const failed = failedStep(log, gaps.own);
@@ -1968,6 +2391,10 @@ function notTheCode(log, gaps) {
   const last = failed.output.slice(-LAST_LINES);
   if (blanked && (blanked.delivers || last.some((line) => REFUSED.test(line))))
     return clip(`step ${blanked.step} (${blanked.name.slice(0, 60)}) ran without ${blanked.secrets.join(", ")}, which OpenCI never gets`);
+  const ref = missingRef(failed.code, failed.output);
+  const unpushed = ref === null ? undefined : gaps.leftOut.find(({ step, pushes }) => isBefore(step, failed.step) && pushes?.includes(ref));
+  if (unpushed)
+    return clip(`step ${failed.step} needs ${ref}, and OpenCI left out step ${unpushed.step} (${unpushed.name.slice(0, 60)}), which pushes it`);
   if (countTests(log) > 0)
     return null;
   for (const program of missingProgram(last)) {
@@ -1983,7 +2410,7 @@ function gapReport(status, log, gaps) {
   const reached = gaps.leftOut.filter(({ step }) => cut || printed.some((line) => line.startsWith(`[openci] step ${step}: `)));
   const leftOut = [];
   let bytes = 0;
-  for (const { step, name, reason } of reached) {
+  for (const { step, name, reason } of [...reached.filter(({ pushes }) => pushes), ...reached.filter(({ pushes }) => !pushes)]) {
     const line = clip(`step ${step}: ${name} - ${reason}`);
     bytes += Buffer.byteLength(JSON.stringify(line)) + 1;
     if (bytes > MAX_LIST_BYTES)
@@ -1992,6 +2419,135 @@ function gapReport(status, log, gaps) {
   }
   return { leftOut, leftOutTotal: reached.length, notCode: status === "failed" ? notTheCode(log, { ...gaps, leftOut: reached }) : null };
 }
+
+// runner/src/test-command.ts
+var TEST_NAME = /^(?:tests?|unit[-_:]?tests?|tests?[-_:](?:unit|ci|all|cov|coverage|integration|e2e))$/;
+var TEST_FILE = /^(?:run[-_]?)?tests?(?:\.(?:sh|py|[cm]?js))?$/;
+var PYTEST_OPTION = /^(?:-[vqsxl]*(?:r\w*|[mknWpo].*)?|--(?:cov(?:-[\w-]+)?|no-cov(?:-on-fail)?|tb|durations|maxfail|timeout(?:[-_]method)?|junit-?xml|disable-warnings|ignore|color|strict-markers|strict-config|dist|capture|verbose|showlocals|import-mode|random-order)(?:=.*)?)$/;
+var JS_OPTION = /^(?:--|-[iwctRr]|--(?:run|ci|coverage(?:\.[\w.-]+)?|no-coverage|runInBand|maxWorkers|verbose|silent|forceExit|detectOpenHandles|config|reporters?|colors?|timeout|exit|recursive|require|project)(?:=.*)?)$/;
+var NODE_OPTION = /^--(?:test|import|require|loader|test-reporter(?:-destination)?|test-concurrency|test-timeout|experimental-[\w-]+|enable-source-maps|no-warnings)(?:=.*)?$/;
+var GO_OPTION = /^-(?:v|race|short|failfast|cover|coverprofile|covermode|coverpkg|timeout|tags|p|parallel|mod|shuffle|json|trimpath|ldflags|count=[1-9]\d*)(?:=.*)?$/;
+var CARGO_OPTION = /^(?:-[vqpF]|--|--(?:workspace|all|all-features|no-default-features|features|release|locked|frozen|offline|verbose|quiet|lib|tests|all-targets|no-fail-fast|package|manifest-path|target|target-dir|nocapture|test-threads)(?:=.*)?)$/;
+var UNITTEST_OPTION = /^(?:-[vqbfspt]|--(?:verbose|buffer|failfast|start-directory|pattern|top-level-directory)(?:=.*)?)$/;
+var DJANGO_OPTION = /^(?:-v|--(?:parallel|keepdb|no-?input|settings|verbosity|failfast|shuffle)(?:=.*)?)$/;
+var TOX_ENVIRONMENT = /^(?:py(?:py)?\d*|tests?|unit)$/;
+var MAX_WORDS2 = 200;
+var nameOf2 = (word) => word?.slice(word.lastIndexOf("/") + 1) ?? "";
+var known = (args, option) => args.every((word) => !word.startsWith("$") && (!word.startsWith("-") || option.test(word)));
+function afterOptions(words, plain, valued) {
+  let i = 0;
+  while (words[i]?.startsWith("-")) {
+    if (valued?.test(words[i]))
+      i += 2;
+    else if (plain.test(words[i]))
+      i++;
+    else
+      return [];
+  }
+  return words.slice(i);
+}
+function runsTests2(words) {
+  const [command, ...args] = words;
+  const program = nameOf2(command);
+  const [first, ...rest] = args;
+  switch (program) {
+    case "sudo":
+    case "env":
+      return runsTests2(args.slice(Math.max(0, args.findIndex((word) => !/^\w+=/.test(word)))));
+    case "timeout":
+      return /^\d+[smh]?$/.test(first ?? "") && runsTests2(rest);
+    case "xvfb-run":
+      return runsTests2(afterOptions(args, /^(?:-a|--auto-servernum|--server-args=.*)$/));
+    case "uvx":
+      return runsTests2(afterOptions(args, /^--with=/, /^(?:--with|--python|-p)$/));
+    case "uv":
+      return first === "run" && runsTests2(afterOptions(rest, /^--(?:no-sync|frozen|locked|isolated|active|dev|all-extras|all-groups|no-default-groups|[\w-]+=.*)$/, /^(?:-p|--(?:python|extra|group|with))$/));
+    case "poetry":
+    case "pipenv":
+      return first === "run" && runsTests2(rest);
+    case "pdm":
+    case "hatch":
+      return first === "run" && (TEST_NAME.test(rest[0] ?? "") ? rest.length === 1 : runsTests2(rest));
+    case "npx":
+    case "bunx":
+      return runsTests2(afterOptions(args, /^(?:-y|--yes|--no-install)$/));
+    case "coverage": {
+      const run = afterOptions(rest, /^(?:-[ap]|--(?:append|branch|parallel-mode|(?:source|omit|include|rcfile)=.*))$/);
+      return first === "run" && (run.length > 0 ? isTestFile(run) : rest.includes("-m") && runsModule(afterOptions(rest.slice(rest.indexOf("-m")), /^-m$/)));
+    }
+    case "pytest":
+    case "py.test":
+    case "unittest":
+    case "tox":
+    case "nox":
+      return runsModule([program, ...args]);
+    case "vitest":
+      return (first === undefined || first === "run" || first.startsWith("-")) && known(args, JS_OPTION);
+    case "jest":
+    case "mocha":
+      return known(args, JS_OPTION);
+    case "playwright":
+      return first === "test" && known(rest, JS_OPTION);
+    case "go":
+      return first === "test" && known(rest, GO_OPTION);
+    case "cargo": {
+      const [verb, ...options] = first?.startsWith("+") ? rest : args;
+      return verb === "test" && known(options, CARGO_OPTION) || verb === "nextest" && options[0] === "run" && known(options.slice(1), CARGO_OPTION);
+    }
+    case "npm":
+    case "pnpm":
+    case "yarn":
+    case "bun": {
+      if (first === "exec" && program !== "bun")
+        return runsTests2(rest[0] === "--" ? rest.slice(1) : rest);
+      const [script, ...options] = first === "run" ? rest : args;
+      if (first !== "run" && program === "npm" && script !== "test" && script !== "t")
+        return false;
+      if (first !== "run" && program === "yarn" && /^(?:jest|vitest|mocha|playwright)$/.test(script ?? ""))
+        return runsTests2(args);
+      return TEST_NAME.test(script === "t" ? "test" : script ?? "") && known(options, JS_OPTION);
+    }
+    case "make":
+    case "just":
+      return args.some((word) => TEST_NAME.test(word)) && known(args, /^-j\d*$/);
+    case "node": {
+      const at = args.indexOf("--test");
+      if (at < 0)
+        return isTestFile(args);
+      return args.slice(0, at).every((word, i) => word.startsWith("-") || /^--(?:import|require|loader)$/.test(args[i - 1] ?? "")) && known(args, NODE_OPTION);
+    }
+    case "bash":
+    case "sh":
+      return isTestFile(args);
+    default:
+      if (!/^python(?:3(?:\.\d+)?)?$/.test(program))
+        return command?.includes("/") === true && isTestFile(words);
+      if (first === "-m")
+        return runsModule(rest);
+      return first !== undefined && nameOf2(first) === "manage.py" ? rest[0] === "test" && known(rest.slice(1), DJANGO_OPTION) : isTestFile(args);
+  }
+}
+var isTestFile = ([file, ...args]) => TEST_FILE.test(nameOf2(file)) && known(args, /^$/);
+function runsModule([module, ...args]) {
+  switch (module) {
+    case "pytest":
+    case "py.test":
+      return known(args, PYTEST_OPTION);
+    case "unittest":
+      return known(args, UNITTEST_OPTION);
+    case "django":
+      return args[0] === "test" && known(args.slice(1), DJANGO_OPTION);
+    case "coverage":
+      return runsTests2([module, ...args]);
+    case "tox":
+      return known(args, /^(?:-[vqrpem]|--|--(?:recreate|parallel))$/) && args.every((word, i) => args[i - 1] !== "-e" || TOX_ENVIRONMENT.test(word)) && !/^(?!run$)[a-z]/.test(args[0] ?? "");
+    case "nox":
+      return known(args, /^-[sr]$/) && args.every((word, i) => args[i - 1] !== "-s" || TOX_ENVIRONMENT.test(word));
+    default:
+      return false;
+  }
+}
+var isTestCommand = (words) => words.length <= MAX_WORDS2 && runsTests2(words);
 
 // runner/src/workflow.ts
 var MAX_DERIVED_BYTES = 72 * 1024;
@@ -2004,13 +2560,26 @@ var ACTION_PATH = /^(?:[^/]+\/)*action\.ya?ml$/i;
 var TRIGGERS = ["push", "pull_request"];
 var ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var NAME_LIMIT = 120;
-var oneLine2 = (text) => text.replace(/\s+/g, " ").trim().slice(0, NAME_LIMIT);
+var oneLine = (text) => text.replace(/\s+/g, " ").trim().slice(0, NAME_LIMIT);
 var comment = (text) => `# ${text.replace(/\s+/g, " ")}`;
 var isMacOrWindows = (text) => /macos|windows/i.test(text);
 var workspaceDir = (text) => {
   const resolved = posix.resolve(WORKSPACE, text);
   return resolved === WORKSPACE || resolved.startsWith(`${WORKSPACE}/`) ? resolved : null;
 };
+function localActionPath(uses) {
+  if (!uses.startsWith("./"))
+    return null;
+  const dir = posix.normalize(uses.slice(2)).replace(/\/+$/, "");
+  return dir.startsWith("..") ? null : dir;
+}
+function localAction(uses, actions) {
+  const dir = localActionPath(uses);
+  if (dir === null || actions === undefined || !Object.hasOwn(actions, dir))
+    return null;
+  const text = actions[dir];
+  return text === undefined ? null : { dir, text };
+}
 function triggers(on) {
   if (typeof on === "string")
     return new Set([on]);
@@ -2019,64 +2588,276 @@ function triggers(on) {
   return new Set(Object.keys(asObj(on) ?? {}));
 }
 var matrixEntries = (value) => Array.isArray(value) ? value.map(asObj).filter((entry) => entry !== null) : [];
-function matrixCombinations(job) {
+function matrixParts(job) {
   const matrix = asObj(asObj(job.strategy)?.matrix);
   const axes = Object.entries(matrix ?? {}).filter(([key, values]) => key !== "include" && key !== "exclude" && Array.isArray(values));
   const include = matrixEntries(matrix?.include);
   if (!matrix || axes.length === 0 && include.length === 0)
     return null;
-  if (axes.length === 0)
-    return include;
-  if (axes.some(([, values]) => values.length === 0))
-    return [];
-  let combos = [{}];
-  for (const [key, values] of axes)
-    combos = combos.flatMap((combo) => values.map((value) => ({ ...combo, [key]: value })));
-  const matches = (combo, entry) => Object.entries(entry).every(([key, value]) => key in combo && combo[key] === value);
-  const exclude = matrixEntries(matrix.exclude);
-  const original = combos.filter((combo) => !exclude.some((entry) => matches(combo, entry)));
-  const expanded = original.map((combo) => ({ ...combo }));
-  const added = [];
-  for (const entry of include) {
-    const targets = original.flatMap((combo, index) => Object.entries(entry).every(([key, value]) => !(key in combo) || combo[key] === value) ? [index] : []);
-    if (targets.length === 0) {
-      added.push(entry);
+  return { axes, include, exclude: matrixEntries(matrix.exclude) };
+}
+var MATRIX_JOB_LIMIT = 256;
+var ITEM_COST = 64;
+var SIZE_LIMIT = 1e5 * ITEM_COST;
+var WORK_LIMIT = 2000000;
+var matrixBudget = () => ({ work: WORK_LIMIT, size: SIZE_LIMIT });
+var CONTAINER = /* @__PURE__ */ Symbol("container");
+var textCost = (text) => ITEM_COST + text.length;
+function valueSize(value) {
+  if (value === null || typeof value !== "object")
+    return ITEM_COST + (typeof value === "string" ? value.length : 0);
+  if (Array.isArray(value))
+    return ITEM_COST + value.reduce((sum, item) => sum + valueSize(item), 0);
+  return ITEM_COST + Object.entries(value).reduce((sum, [key, item]) => sum + textCost(key) + valueSize(item), 0);
+}
+function duplicateCaseKeys(value) {
+  if (value === null || typeof value !== "object")
+    return false;
+  if (Array.isArray(value))
+    return value.some(duplicateCaseKeys);
+  const seen = new Set;
+  for (const [key, item] of Object.entries(value)) {
+    const lower = key.toLowerCase();
+    if (seen.has(lower))
+      return true;
+    seen.add(lower);
+    if (duplicateCaseKeys(item))
+      return true;
+  }
+  return false;
+}
+function matrixDuplicateKeys(job) {
+  const matrix = asObj(asObj(job.strategy)?.matrix);
+  return matrix !== null && duplicateCaseKeys(matrix);
+}
+function sizedPairs(entry) {
+  let size = ITEM_COST;
+  const pairs = Object.entries(entry).map(([key, value]) => {
+    const keyCost = textCost(key);
+    const valueCost = valueSize(value);
+    size += keyCost + valueCost;
+    return { key, value, keyCost, valueCost, size: keyCost + valueCost };
+  });
+  return { pairs, size };
+}
+function* product(axes) {
+  const at = axes.map(() => 0);
+  for (;; ) {
+    yield axes.map((values, i) => values[at[i]]);
+    let i = axes.length - 1;
+    while (i >= 0 && ++at[i] === axes[i]?.length)
+      at[i--] = 0;
+    if (i < 0)
+      return;
+  }
+}
+function matrixPlan(job, budget) {
+  if (matrixDuplicateKeys(job)) {
+    return { kind: "invalid", code: "matrix-duplicate-keys", reason: "matrix mapping has keys that differ only in letter case" };
+  }
+  const parts = matrixParts(job);
+  if (!parts)
+    return { kind: "ok", combos: [{}], shown: [{}] };
+  if (parts.axes.some(([, values]) => values.length === 0))
+    return { kind: "ok", combos: [], shown: [] };
+  if (budget.work <= 0 || budget.size <= 0)
+    return { kind: "too-large" };
+  const charge = (size) => {
+    budget.size -= size;
+    return budget.size >= 0;
+  };
+  const spendWork = (work) => {
+    budget.work -= work;
+    return budget.work >= 0;
+  };
+  const children = new Map;
+  let nextId = 1;
+  const intern = (parent, key) => {
+    let map = children.get(parent);
+    if (!map)
+      children.set(parent, map = new Map);
+    const lower = key.toLowerCase();
+    let id = map.get(lower);
+    if (id === undefined)
+      map.set(lower, id = nextId++);
+    return id;
+  };
+  const buildLeaves = (value) => {
+    const leaves = new Map;
+    const visit = (path, item) => {
+      if (item === null || typeof item !== "object") {
+        leaves.set(path, item);
+        return;
+      }
+      leaves.set(path, CONTAINER);
+      for (const [key, child] of Object.entries(item))
+        visit(intern(path, key), child);
+    };
+    visit(0, value);
+    return leaves;
+  };
+  const axes = parts.axes.map(([key, values]) => {
+    const keyCost = textCost(key);
+    return values.map((value) => ({ key, value, keyCost, size: valueSize(value) }));
+  });
+  const axisOf = new Map(parts.axes.map(([key], index) => [key.toLowerCase(), index]));
+  const isAxis = (key) => axisOf.has(key.toLowerCase());
+  const filterOf = (sized) => {
+    const axisPairs = sized.pairs.flatMap((pair) => {
+      const axis = axisOf.get(pair.key.toLowerCase());
+      return axis === undefined ? [] : [{ axis, pair }];
+    });
+    if (axisPairs.length > 0) {
+      const filterSize = axisPairs.length === sized.pairs.length ? sized.size : ITEM_COST + axisPairs.reduce((sum, { pair }) => sum + pair.size, 0);
+      if (!charge(filterSize))
+        return null;
+    }
+    const leaves = [];
+    for (const { axis, pair } of axisPairs) {
+      for (const [path, value] of buildLeaves(pair.value))
+        if (value !== CONTAINER)
+          leaves.push({ axis, path, value });
+    }
+    const cost = leaves.reduce((sum, { value }) => sum + 1 + (typeof value === "string" ? Math.floor(value.length / 100) : 0), 1);
+    const matches = (combo) => {
+      for (const { axis, path, value } of leaves) {
+        const axisValue = combo[axis];
+        if (axisValue.leaves === undefined) {
+          if (!charge(axisValue.size))
+            return "too-large";
+          axisValue.leaves = buildLeaves(axisValue.value);
+        }
+        const found = axisValue.leaves.get(path) ?? null;
+        if (found === CONTAINER || typeof found === "string" && typeof value === "string" && found.length !== value.length)
+          return false;
+        if (!looseEqual(value, found))
+          return false;
+      }
+      return true;
+    };
+    return { cost, matches };
+  };
+  const exclude = [];
+  for (const entry of parts.exclude) {
+    if (!Object.keys(entry).every(isAxis))
+      continue;
+    const filter = filterOf(sizedPairs(entry));
+    if (filter === null)
+      return { kind: "too-large" };
+    exclude.push(filter);
+  }
+  const original = [];
+  const originalSizes = [];
+  for (const combo of axes.length > 0 ? product(axes) : []) {
+    if (!spendWork(1 + axes.length))
+      return { kind: "too-large" };
+    let excluded = false;
+    for (const { cost, matches } of exclude) {
+      if (!spendWork(cost))
+        return { kind: "too-large" };
+      const verdict = matches(combo);
+      if (verdict === "too-large")
+        return { kind: "too-large" };
+      excluded = verdict;
+      if (excluded)
+        break;
+    }
+    if (excluded)
+      continue;
+    const size = ITEM_COST + combo.reduce((sum, value) => sum + value.keyCost + value.size, 0);
+    if (!charge(size))
+      return { kind: "too-large" };
+    original.push(combo);
+    originalSizes.push(size);
+    if (original.length > MATRIX_JOB_LIMIT)
+      return { kind: "too-large" };
+  }
+  const shown = original.map((combo) => Object.fromEntries(combo.map(({ key, value }) => [key, value])));
+  const shownSizes = [...originalSizes];
+  const extras = original.map(() => new Map);
+  for (const entry of parts.include) {
+    const sized = sizedPairs(entry);
+    const filter = filterOf(sized);
+    if (filter === null)
+      return { kind: "too-large" };
+    const { cost, matches } = filter;
+    const extraPairs = sized.pairs.filter((pair) => !isAxis(pair.key));
+    let matched = false;
+    for (const [index, combo] of original.entries()) {
+      if (!spendWork(cost))
+        return { kind: "too-large" };
+      const verdict = matches(combo);
+      if (verdict === "too-large")
+        return { kind: "too-large" };
+      if (!verdict)
+        continue;
+      matched = true;
+      const map = extras[index];
+      for (const pair of extraPairs) {
+        const lower = pair.key.toLowerCase();
+        const existing = map.get(lower);
+        const size = existing === undefined ? pair.size : textCost(existing.key) + pair.valueCost;
+        if (!charge(size))
+          return { kind: "too-large" };
+        map.set(lower, { key: existing?.key ?? pair.key, value: pair.value, size });
+      }
+    }
+    if (matched)
+      continue;
+    if (!spendWork(1) || !charge(sized.size))
+      return { kind: "too-large" };
+    const added = Object.fromEntries([...sized.pairs.filter((pair) => isAxis(pair.key)), ...sized.pairs.filter((pair) => !isAxis(pair.key))].map((pair) => [pair.key, pair.value]));
+    shown.push(added);
+    shownSizes.push(sized.size);
+    if (shown.length > MATRIX_JOB_LIMIT)
+      return { kind: "too-large" };
+  }
+  const combos = [];
+  for (let index = 0;index < shown.length; index++) {
+    const map = extras[index];
+    if (!map || map.size === 0) {
+      combos.push(shown[index]);
       continue;
     }
-    for (const index of targets) {
-      const originalCombo = original[index];
-      const combo = expanded[index];
-      for (const [key, value] of Object.entries(entry))
-        if (!(key in originalCombo))
-          combo[key] = value;
+    let size = shownSizes[index];
+    for (const extra of map.values())
+      size += extra.size;
+    if (!charge(size))
+      return { kind: "too-large" };
+    combos.push(Object.fromEntries([...Object.entries(shown[index]), ...[...map.values()].map(({ key, value }) => [key, value])]));
+  }
+  return { kind: "ok", combos, shown };
+}
+function matrixCandidates(combos) {
+  const lists = new Map;
+  for (const combo of combos) {
+    for (const [name, value] of Object.entries(combo)) {
+      const key = name.toLowerCase();
+      const values = lists.get(key);
+      if (values)
+        values.add(value);
+      else
+        lists.set(key, new Set([value]));
     }
   }
-  return [...expanded, ...added];
+  return new Map([...lists].map(([key, values]) => [key, [...values]]));
 }
-function matrixCandidates(job) {
-  const lists = {};
-  for (const combo of matrixCombinations(job) ?? []) {
-    for (const [key, value] of Object.entries(combo)) {
-      const values = lists[key] ??= [];
-      if (!values.includes(value))
-        values.push(value);
-    }
-  }
-  return lists;
-}
-function firstMatrix(job) {
-  const combos = matrixCombinations(job) ?? [];
+function runnableCombos(combos) {
   const isOther = (value) => typeof value === "string" && isMacOrWindows(value);
-  const picked = combos.find((combo) => !Object.values(combo).some(isOther)) ?? combos[0];
-  return picked ? { ...picked } : {};
+  const all = [...combos.keys()];
+  const linux = all.filter((index) => !Object.values(combos[index]).some(isOther));
+  return linux.length > 0 ? linux : all;
 }
 function runnerLabels(runsOn) {
-  if (typeof runsOn === "string")
-    return [runsOn];
+  const convert = (value) => typeof value === "number" ? numberText(value) : value;
+  const text = scalarText(runsOn);
+  if (text !== null)
+    return [text];
   if (Array.isArray(runsOn))
-    return runsOn;
+    return runsOn.map(convert);
   const labels = asObj(runsOn)?.labels;
-  return typeof labels === "string" ? [labels] : Array.isArray(labels) ? labels : [];
+  const label = scalarText(labels);
+  return label !== null ? [label] : Array.isArray(labels) ? labels.map(convert) : [];
 }
 var GITHUB_IMAGE = /^ubuntu-(?:latest|slim|\d\d\.\d\d)(?:-arm)?$/i;
 function runnerEnvironment(runsOn, lookup) {
@@ -2093,7 +2874,7 @@ function runnerEnvironment(runsOn, lookup) {
     } catch {
       return false;
     }
-    return GITHUB_IMAGE.test(value === UNKNOWN ? /\|\|\s*'([^']*)'\s*$/.exec(whole)?.[1] ?? "" : String(value));
+    return GITHUB_IMAGE.test(value === UNKNOWN ? /\|\|\s*'([^']*)'\s*$/.exec(whole)?.[1] ?? "" : typeof value === "number" ? numberText(value) : String(value));
   };
   return labels.length > 0 && labels.every(isGithubs) ? "github-hosted" : null;
 }
@@ -2106,14 +2887,20 @@ function runsOnLinux(runsOn, lists) {
       continue;
     if (label.includes("${{")) {
       const only = /^\$\{\{\s*matrix(?:\.([A-Za-z0-9_-]+)|\[\s*['"]([A-Za-z0-9_-]+)['"]\s*\])\s*\}\}$/.exec(label.trim());
-      if (only && (lists[only[1] ?? only[2]] ?? []).some((value) => typeof value === "string" && !isMacOrWindows(value))) {
+      if (only && (lists.get((only[1] ?? only[2]).toLowerCase()) ?? []).some((value) => {
+        const text = scalarText(value);
+        return text !== null && !isMacOrWindows(text);
+      })) {
         linux = true;
         continue;
       }
       const systems = [...label.matchAll(/'([^']*)'/g)].map((match) => match[1]);
       for (const [, dotAxis, bracketAxis] of label.matchAll(/matrix(?:\.([A-Za-z0-9_-]+)|\[\s*['"]([A-Za-z0-9_-]+)['"]\s*\])/g)) {
-        const axis = dotAxis ?? bracketAxis;
-        systems.push(...(lists[axis] ?? []).filter((value) => typeof value === "string"));
+        const axis = (dotAxis ?? bracketAxis).toLowerCase();
+        systems.push(...(lists.get(axis) ?? []).flatMap((value) => {
+          const text = scalarText(value);
+          return text === null ? [] : [text];
+        }));
       }
       const known = systems.filter((system) => /ubuntu|linux|macos|windows/i.test(system));
       const linuxSystem = known.some((system) => /ubuntu|linux/i.test(system));
@@ -2130,33 +2917,113 @@ function runsOnLinux(runsOn, lists) {
   return linux || selfHosted && !other;
 }
 var NAME_ORDER = [/(?<!la)test(?!ed|s?[-_ ]*passed)/i, /latest/i, /test/i, /(^|[^a-z])ci([^a-z]|$)|check/i, /build/i, /(?:)/];
-var delivers = (name) => /deploy|publish|release|testflight/i.test(name.replace(/(?:check|build)[-_ ]*release|release[-_ ]*(?:check|build)/gi, ""));
-function rankJob(file, id, job, order) {
-  const names = [id, asText(job.name) ?? ""];
-  const label = names.join(" ");
-  const last = delivers(label) && !/(?<!la|at)test(?!flight|[-_ ]?pypi)/i.test(label);
+var delivers = (name) => /deploy|publish|release|testflight/i.test(name.replace(/(?:check|build)[-_ ]*release|release[-_ ]*(?:check|build)|\b(?:not|never|without)\b[^.,;()]*/gi, ""));
+function isDeliveryJob(id, job) {
+  const label = [id, asText(job.name) ?? ""].join(" ");
+  return delivers(label) && !/(?<!la|at)test(?!flight|[-_ ]?pypi)/i.test(label);
+}
+var onlyNamedDelivery = (id, job) => isDeliveryJob(id, job) && !/(?:^|[^a-z])ci(?:[^a-z]|$)|check|build|lint|verif|valid/i.test(`${id} ${asText(job.name) ?? ""}`);
+var GATE_COMMAND = /(?:(if|elif|then|else|do|!)|(\[\[)|echo|printf|exit|test|\[|true|false|:|for|fi|done|continue|break)(?=[\s;]|$)/y;
+var GATE_END = /[\r\n;]|&&|\|\|/y;
+var GATE_WORD = /"(?:[^"\\$`]|\\[^$\n]|\$(?=\w)|\$\{\w+\}|\$\{\{\s*(?:needs\.[\w-]+\.(?:result|outputs\.[\w-]+)|contains\(\s*needs\.\*\.result\s*,\s*'\w+'\s*\)|toJSON\(\s*needs\s*\))\s*\}\})*"|'(?:[^'$`]|\$\{\{\s*(?:needs\.[\w-]+\.(?:result|outputs\.[\w-]+)|contains\(\s*needs\.\*\.result\s*,\s*'\w+'\s*\)|toJSON\(\s*needs\s*\))\s*\}\})*'|\$\w+|\$\{\w+\}|\$\{\{\s*(?:needs\.[\w-]+\.(?:result|outputs\.[\w-]+)|contains\(\s*needs\.\*\.result\s*,\s*'\w+'\s*\)|toJSON\(\s*needs\s*\))\s*\}\}|(?:>>[ \t]*(?:"\$GITHUB_STEP_SUMMARY"|"\$\{GITHUB_STEP_SUMMARY\}"|\$GITHUB_STEP_SUMMARY|\$\{GITHUB_STEP_SUMMARY\})|>&2)(?=[\s;]|$)|[\w.\/:=!,%@+-]+|\]/y;
+var GATE_SPACE = /[ \t]+/y;
+var GATE_STEP_KEYS = new Set(["name", "id", "if", "env", "run", "shell", "timeout-minutes"]);
+var READS_NEEDS = /\bneeds(?:\.|\[|\s*\))/;
+var STARTUP_ENV = /^(?:BASH|LD_|PATH$|ENV$)/;
+function onlyChecks(run) {
+  let at = 0;
+  let command = true;
+  let condition = false;
+  const next = (pattern) => {
+    pattern.lastIndex = at;
+    const found = pattern.exec(run);
+    if (found)
+      at = pattern.lastIndex;
+    return found;
+  };
+  while (at < run.length) {
+    const spaced = next(GATE_SPACE) !== null || at === 0 || /[\n;]/.test(run[at - 1]);
+    if (at === run.length)
+      break;
+    if (spaced && run[at] === "#") {
+      const end = run.indexOf(`
+`, at);
+      const comment = run.slice(at, end < 0 ? run.length : end);
+      if (comment.includes("${{"))
+        return false;
+      at += comment.length;
+    } else if (condition && spaced && run.startsWith("]]", at)) {
+      at += 2;
+      condition = false;
+    } else if (next(GATE_END)) {
+      command = !condition;
+    } else if (command) {
+      const word = next(GATE_COMMAND);
+      if (!word)
+        return false;
+      command = word[1] !== undefined;
+      condition = word[2] !== undefined;
+    } else if (!next(GATE_WORD))
+      return false;
+  }
+  return !condition;
+}
+function gateOnly(job, workflow) {
+  if (job.needs === undefined || !Array.isArray(job.steps) || job.steps.length === 0)
+    return false;
+  const steps = job.steps.map((step) => asObj(step) ?? {});
+  if (!steps.every((step) => asText(step.run) !== null && Object.keys(step).every((key) => GATE_STEP_KEYS.has(key))))
+    return false;
+  const shells = [...steps, ...[workflow, job].map((owner) => asObj(asObj(owner.defaults)?.run) ?? {})].map(({ shell }) => shell);
+  if (!shells.every((shell) => shell === undefined || shell === "bash"))
+    return false;
+  if ([workflow, job, ...steps].some(({ env }) => env !== undefined && (asObj(env) === null || Object.keys(asObj(env) ?? {}).some((name) => STARTUP_ENV.test(name)))))
+    return false;
+  const reads = [job, ...steps].some((part) => {
+    const texts = [...Object.values(asObj(part.env) ?? {}).map(asText), asText(part.run)?.replace(/(^|[\s;])#[^\n]*/g, "$1")];
+    return [asText(part.if), ...texts.flatMap((text) => text?.match(/\$\{\{[^{}]*\}\}/g) ?? [])].some((text) => READS_NEEDS.test(text?.replace(/'[^']*'/g, "''") ?? ""));
+  });
+  return reads && steps.every((step) => onlyChecks(asText(step.run) ?? ""));
+}
+function rankJob(file, id, job, workflow, order) {
+  const label = [id, asText(job.name) ?? ""].join(" ");
+  const last = isDeliveryJob(id, job);
   const tier = NAME_ORDER.findIndex((pattern) => pattern.test(last ? label.replace(/latest/gi, "") : label));
   const fileScore = /(?<!la)test|ci/i.test(posix.basename(file)) ? 0 : 1;
-  return [last ? 1 : 0, tier, job.needs === undefined ? 0 : 1, fileScore, order];
+  return [last ? 1 : 0, gateOnly(job, workflow) ? 1 : 0, tier, job.needs === undefined ? 0 : 1, fileScore, order];
 }
-function ineligible(job, lists) {
+var JOB_PROBLEM_TEXT = {
+  "reusable-workflow": "reusable workflow job",
+  "runs-on-not-linux": "runs-on is not linux",
+  services: "uses services",
+  container: "uses a container",
+  "if-secrets": "if references secrets",
+  "no-steps": "no steps"
+};
+function jobProblems(job, lists) {
+  const problems = [];
   if (job.uses !== undefined)
-    return "reusable workflow job";
-  if (matrixCombinations(job)?.length === 0)
-    return "matrix has no combinations";
+    problems.push("reusable-workflow");
   if (!runsOnLinux(job["runs-on"], lists))
-    return "runs-on is not linux";
+    problems.push("runs-on-not-linux");
   if (job.services !== undefined)
-    return "uses services";
+    problems.push("services");
   if (job.container !== undefined)
-    return "uses a container";
+    problems.push("container");
   const condText = asText(job.if);
   if (condText !== null && conditionReferencesSecrets(condText))
-    return "if references secrets";
-  return Array.isArray(job.steps) ? null : "no steps";
+    problems.push("if-secrets");
+  if (!Array.isArray(job.steps))
+    problems.push("no-steps");
+  return problems;
+}
+function ineligible(job, lists) {
+  const [problem] = jobProblems(job, lists);
+  return problem === undefined ? null : JOB_PROBLEM_TEXT[problem];
 }
 function collectCandidates(sources) {
   const out = [];
+  const budget = matrixBudget();
   let order = 0;
   for (const source of [...sources].sort((a, b) => a.path.localeCompare(b.path))) {
     let workflow;
@@ -2170,9 +3037,12 @@ function collectCandidates(sources) {
       continue;
     for (const [id, value] of Object.entries(jobs)) {
       const job = asObj(value);
-      if (!job || ineligible(job, matrixCandidates(job)) !== null)
+      if (!job)
         continue;
-      out.push({ file: source.path, id, job, workflow, rank: rankJob(source.path, id, job, order++) });
+      const plan = matrixPlan(job, budget);
+      if (plan.kind !== "ok" || plan.combos.length === 0 || ineligible(job, matrixCandidates(plan.combos)) !== null)
+        continue;
+      out.push({ file: source.path, id, job, workflow, combos: runnableCombos(plan.combos).map((index) => ({ matrix: plan.combos[index], index })), rank: rankJob(source.path, id, job, workflow, order++) });
     }
   }
   return out.sort((a, b) => {
@@ -2182,45 +3052,52 @@ function collectCandidates(sources) {
     return 0;
   });
 }
-function walk(value, path) {
-  let current = value;
+function matrixValue(matrix, path) {
+  let current = matrix;
   for (const part of path) {
-    const next = asObj(current)?.[part];
-    if (next === undefined)
+    const inner = asObj(current);
+    if (!inner)
       return null;
-    current = next;
+    const key = Object.hasOwn(inner, part) ? part : Object.keys(inner).find((name) => name.toLowerCase() === part.toLowerCase());
+    if (key === undefined)
+      return null;
+    current = inner[key];
   }
-  return typeof current === "string" || typeof current === "boolean" || current === null ? current : UNKNOWN;
+  return typeof current === "string" || typeof current === "number" || typeof current === "boolean" || current === null ? current : UNKNOWN;
 }
 var PUSH_EVENT_KEYS = new Set(["after", "base_ref", "before", "commits", "compare", "created", "deleted", "enterprise", "forced", "head_commit", "installation", "organization", "pusher", "ref", "repository", "sender"]);
-function githubValue({ sha, repository }, path) {
+function githubValue(ctx, path) {
+  const { sha, repository, event } = ctx;
   const [owner = "", name = ""] = repository.split("/");
-  const known = new Map([
-    ["workspace", WORKSPACE],
-    ["sha", sha],
-    ["repository", repository],
-    ["repository_owner", owner],
-    ["event_name", "push"],
-    ["head_ref", ""],
-    ["base_ref", ""],
-    ["server_url", "https://github.com"],
-    ["api_url", "https://api.github.com"],
-    ["graphql_url", "https://api.github.com/graphql"],
-    ["event.after", sha],
-    ["event.head_commit.id", sha],
-    ["event.repository.name", name],
-    ["event.repository.full_name", repository]
-  ]);
-  const value = known.get(path.join("."));
+  const isPush = event === undefined || event.name === "push";
+  const known = [
+    [["workspace"], WORKSPACE],
+    [["sha"], sha],
+    [["repository"], repository],
+    [["repository_owner"], owner],
+    [["event_name"], event?.name ?? "push"],
+    [["head_ref"], event ? event.headRef : ""],
+    [["base_ref"], event ? event.baseRef : ""],
+    [["server_url"], "https://github.com"],
+    [["api_url"], "https://api.github.com"],
+    [["graphql_url"], "https://api.github.com/graphql"],
+    [["event", "repository", "name"], name],
+    [["event", "repository", "full_name"], repository]
+  ];
+  if (isPush)
+    known.push([["event", "after"], sha], [["event", "head_commit", "id"], sha]);
+  if (event !== undefined)
+    known.push([["event", "action"], event.action]);
+  const value = known.find(([key]) => key.length === path.length && key.every((part, index) => part === path[index]))?.[1];
   if (value !== undefined)
     return value;
-  return path[0] === "event" && path[1] !== undefined && !PUSH_EVENT_KEYS.has(path[1].toLowerCase()) ? "" : UNKNOWN;
+  return isPush && path[0] === "event" && path[1] !== undefined && !PUSH_EVENT_KEYS.has(path[1].toLowerCase()) ? "" : UNKNOWN;
 }
 function lookupFor(state) {
   return ([root, ...rest]) => {
     switch (root) {
       case "matrix":
-        return walk(state.matrix, rest);
+        return matrixValue(state.matrix, rest);
       case "env":
         return state.masked.has(rest[0]) ? "" : state.env[rest[0]] ?? UNKNOWN;
       case "inputs":
@@ -2283,7 +3160,24 @@ function asksSecret(text, state) {
 function resolveEnv(block, state, notes) {
   const values = {};
   const leftOut = [];
-  const unsure = [];
+  const omitted = new Set;
+  const unsure = new Set;
+  const masked = new Set(state.masked);
+  const baseLookup = lookupFor(state);
+  const lookup = (path) => {
+    if (path[0] !== "env")
+      return baseLookup(path);
+    const name = path[1];
+    if (name !== undefined && masked.has(name))
+      return "";
+    if (name !== undefined && Object.hasOwn(values, name))
+      return values[name];
+    return state.env[name] ?? UNKNOWN;
+  };
+  const known = (path) => {
+    const name = path[1] ?? "";
+    return path[0] === "env" && (unsure.has(name) || omitted.has(name) || state.unsure.has(name) && !Object.hasOwn(values, name)) ? UNKNOWN : lookup(path);
+  };
   for (const [name, value] of Object.entries(asObj(block) ?? {})) {
     const text = asText(value);
     if (text === null || !ENV_NAME.test(name))
@@ -2291,16 +3185,15 @@ function resolveEnv(block, state, notes) {
     if (asksSecret(text, state)) {
       notes.push(`env ${name} left out: it references secrets`);
       leftOut.push(name);
+      omitted.add(name);
+      masked.add(name);
       continue;
     }
-    const masked = new Set([...state.masked, ...leftOut]);
-    const lookup = lookupFor({ ...state, env: { ...state.env, ...values }, masked });
-    const known = (path) => path[0] === "env" && (unsure.includes(path[1] ?? "") || leftOut.includes(path[1] ?? "") || state.unsure.has(path[1] ?? "") && !Object.hasOwn(values, path[1] ?? "")) ? UNKNOWN : lookup(path);
     if (hasUnknown(text, known))
-      unsure.push(name);
+      unsure.add(name);
     values[name] = interpolate(text, lookup);
   }
-  return { values, leftOut, unsure };
+  return { values, leftOut, unsure: [...unsure] };
 }
 function applyEnv(state, layer) {
   const env = { ...state.env, ...layer.values };
@@ -2382,7 +3275,7 @@ function keepsFiles(step, ctx) {
   if (step === null || uses === undefined)
     return step !== null;
   if (uses.startsWith("./")) {
-    const text = ctx.actions?.[posix.normalize(uses.slice(2)).replace(/\/+$/, "")];
+    const text = localAction(uses, ctx.actions)?.text;
     return text !== undefined && isComposite(text) && ![...text.matchAll(/\buses\b['"]?\s*:\s*['"]?([^\s'"#]+)/g)].some(([, inner]) => !keepsFiles({ uses: inner }, { ...ctx, actions: {} }));
   }
   const action = uses.split("@")[0].toLowerCase();
@@ -2412,7 +3305,7 @@ function mapAction(uses, inputs, ctx, unknownInputs, sparse = null) {
   const action = name.toLowerCase();
   const runtime = RUNTIME_NOTES[action];
   if (runtime) {
-    const requested = inputs[runtime.key] ? `requested ${runtime.key} ${oneLine2(inputs[runtime.key])}, using the mounted ${runtime.label}:` : `using the mounted ${runtime.label}:`;
+    const requested = inputs[runtime.key] ? `requested ${runtime.key} ${oneLine(inputs[runtime.key])}, using the mounted ${runtime.label}:` : `using the mounted ${runtime.label}:`;
     const pythonShim = action === "actions/setup-python" ? ' && { command -v python >/dev/null 2>&1 || ln -s "$(command -v python3)" /usr/local/bin/python; }' : "";
     return { outcome: "mapped", detail: `mounted ${runtime.label} on PATH`, command: `openci_note ${sq(`${uses}: ${requested}`)} "$(${runtime.version} 2>&1 | head -n1)"${pythonShim}` };
   }
@@ -2423,13 +3316,13 @@ function mapAction(uses, inputs, ctx, unknownInputs, sparse = null) {
       if (unknownInputs.has("repository"))
         return { outcome: "skipped", detail: "checks out an unknown repository" };
       if (repository !== "" && repository.toLowerCase() !== ctx.repository.toLowerCase())
-        return { outcome: "skipped", detail: `checks out another repository (${oneLine2(repository)})` };
+        return { outcome: "skipped", detail: `checks out another repository (${oneLine(repository)})` };
     }
     if (unknownInputs.has("ref"))
       return { outcome: "skipped", detail: "checks out an unknown ref" };
     const ref = (inputs.ref ?? "").trim();
     if (ref !== "" && ref.toLowerCase() !== ctx.sha.toLowerCase())
-      return { outcome: "skipped", detail: `checks out another ref (${oneLine2(ref)})` };
+      return { outcome: "skipped", detail: `checks out another ref (${oneLine(ref)})` };
     if (unknownInputs.has("path"))
       return { outcome: "skipped", detail: "checks out into an unknown path" };
     const submodules = /^(true|recursive)$/i.test(inputs.submodules ?? "") ? inputs.submodules.toLowerCase() : "false";
@@ -2442,7 +3335,7 @@ function mapAction(uses, inputs, ctx, unknownInputs, sparse = null) {
       return { outcome: "mapped", detail: "source is already at /work", command: checkout };
     const target = workspaceDir(path);
     if (target === null)
-      return { outcome: "skipped", detail: `checks out outside the workspace (${oneLine2(path)})` };
+      return { outcome: "skipped", detail: `checks out outside the workspace (${oneLine(path)})` };
     if (target === WORKSPACE)
       return { outcome: "mapped", detail: "source is already at /work", command: checkout };
     const relative = target.slice(`${WORKSPACE}/`.length);
@@ -2461,20 +3354,23 @@ function mapAction(uses, inputs, ctx, unknownInputs, sparse = null) {
     const spec = inputs.tool ?? (/^v\d/.test(ref) ? "" : ref);
     const tools = spec.split(/[\s,]+/).filter(Boolean).map((t) => t.replace(/@latest$/, "").replace(/^nextest(?=@|$)/, "cargo-nextest"));
     if (tools.length === 0 || !tools.every((t) => /^[A-Za-z0-9._-]+(@[A-Za-z0-9.+_-]+)?$/.test(t)))
-      return { outcome: "skipped", detail: `unsupported tool list ${oneLine2(spec)}` };
+      return { outcome: "skipped", detail: `unsupported tool list ${oneLine(spec)}` };
     return { outcome: "mapped", detail: `cargo-binstall ${tools.join(" ")}`, command: `{ ${BINSTALL_INSTALL} && cargo-binstall --no-confirm ${tools.map(sq).join(" ")} >&2; } || openci_note ${sq(`${tools.join(" ")} could not be installed`)}` };
   }
   if (action === "astral-sh/setup-uv")
     return { outcome: "mapped", detail: "uv installed with the astral.sh installer", command: UV_INSTALL };
   if (action === "goto-bus-stop/setup-zig" || action === "mlugg/setup-zig")
-    return { outcome: "mapped", detail: `zig ${oneLine2(inputs.version || "of build.zig.zon or the latest release")}`, command: `openci_zig ${sq(inputs.version ?? "")}` };
+    return { outcome: "mapped", detail: `zig ${oneLine(inputs.version || "of build.zig.zon or the latest release")}`, command: `openci_zig ${sq(inputs.version ?? "")}` };
   if (NOT_NEEDED.some((prefix) => action.startsWith(prefix)))
     return { outcome: "mapped", detail: "not needed (cache, artifact or coverage upload)" };
-  return { outcome: "skipped", detail: `unsupported action ${oneLine2(uses)}` };
+  return { outcome: "skipped", detail: `unsupported action ${oneLine(uses)}` };
 }
 var CONDITION_FALSE = "condition is false";
 function stringsOf(step) {
-  const text = (value) => typeof value === "string" ? [value] : [];
+  const text = (value) => {
+    const text = asText(value);
+    return text === null ? [] : [text];
+  };
   const given = (asText(step.uses) ?? "").startsWith("./") ? [] : Object.values(asObj(step.with) ?? {}).flatMap(text);
   return [...text(step.run), ...text(step.uses), ...text(step["working-directory"]), ...given];
 }
@@ -2516,6 +3412,12 @@ function compileStep(step, n, slot, state, defaults, notes) {
   const hold = compiled.hold ?? holdOf(step, state);
   return hold === null ? compiled : { ...compiled, hold };
 }
+var preparation = new WeakMap;
+function preparesOnly(step, run) {
+  const known = preparation.get(step) ?? isPreparation(run);
+  preparation.set(step, known);
+  return known;
+}
 function compileOnly(step, n, slot, state, defaults, notes) {
   const ownEnv = resolveEnv(step.env, state, notes);
   const stepEnv = overlayEnv(state.actionEnv, ownEnv);
@@ -2528,7 +3430,7 @@ function compileOnly(step, n, slot, state, defaults, notes) {
   const run = asText(step.run);
   const uses = asText(step.uses);
   const rawName = asText(step.name);
-  const name = oneLine2(interpolate(rawName ?? (run ? run.split(`
+  const name = oneLine(interpolate(rawName ?? (run ? run.split(`
 `).find((line) => line.trim() !== "") ?? "run" : uses ?? `step ${n}`), lookup)) || `step ${n}`;
   const stepId = asText(step.id);
   const mark = (outcome, conclusion) => stepId === null ? [] : [`OPENCI_STEP_OUTCOME[${slot}]=${outcome}`, `OPENCI_STEP_CONCLUSION[${slot}]=${conclusion}`];
@@ -2536,10 +3438,14 @@ function compileOnly(step, n, slot, state, defaults, notes) {
   const guard = asText(step.if);
   let gate = null;
   const gated = (lines) => gate === null ? lines : [...gate.setup, `if ${gate.test}; then`, ...lines, "else", `echo ${sq(`[openci] step ${n}: ${name} - skipped: ${CONDITION_FALSE}`)}`, ...mark("skipped", "skipped"), "fi"];
+  const command = run === null ? "" : interpolate(run, lookup);
+  const filled = run === null ? undefined : { command, env: { ...state.env, ...stepEnv.values } };
+  const delivery = filled === undefined ? "none" : deliveryOf(filled.command, filled.env);
+  const sending = delivery !== "none" || uses !== null && run === null && actionSends(interpolate(uses, lookup), asText(asObj(step.with)?.push) ?? undefined);
   const skip = (reason, more = {}) => {
     if (reason !== CONDITION_FALSE && !(uses !== null && hasNoEffect(uses)))
-      state.gaps.leftOut.push({ step: String(n), name, reason, sets: more.sets ?? setsUp(uses, run) });
-    return { report: { name, outcome: "skipped", detail: reason }, lines: gated([`echo ${sq(`[openci] step ${n}: ${name} - skipped: ${reason}`)}`, ...mark("skipped", "skipped")]), continues: false, conditional: false, ...more.hold === undefined ? {} : { hold: more.hold } };
+      state.gaps.leftOut.push({ step: String(n), name, reason, sets: more.sets ?? setsUp(uses, run), ...sending ? { pushes: reason === NEVER_SENDS ? pushedRefs(command) : [] } : {} });
+    return { report: { name, outcome: "skipped", detail: reason }, lines: gated([`echo ${sq(`[openci] step ${n}: ${name} - skipped: ${reason}`)}`, ...mark("skipped", "skipped")]), continues: false, conditional: false, check: false, filled, ...more.hold === undefined ? {} : { hold: more.hold } };
   };
   const asksSecrets = stringsOf(step).some((part) => asksSecret(part, state));
   if (guard !== null) {
@@ -2553,8 +3459,12 @@ function compileOnly(step, n, slot, state, defaults, notes) {
     } else if (!verdict)
       return skip(CONDITION_FALSE);
   }
+  if (delivery === "only")
+    return skip(NEVER_SENDS);
   if (asksSecrets)
     return skip("references secrets");
+  if (delivery === "with-tests")
+    throw new SendsWithTests;
   const secrets = [...ownEnv.leftOut, ...[...masked].filter((name) => !ownEnv.leftOut.includes(name) && new RegExp(`\\b${name}\\b`).test(text))];
   if (secrets.length > 0)
     state.gaps.blanked.push({ step: String(n), name, secrets, delivers: onlyDelivers(`${name} ${text}`) });
@@ -2572,24 +3482,24 @@ function compileOnly(step, n, slot, state, defaults, notes) {
       if ("reason" in action)
         return skip(action.reason, action);
       const execution = action.call === null ? [...action.lines, ...success] : [...action.lines, `if ${action.call}; then`, ...succeeded, "else", failed, ...mark("failure", "success"), "openci_load", "fi"];
-      return { report: { name, outcome: action.outcome, detail: action.detail }, lines: gated([header, ...execution, ...action.restore]), continues, conditional: gate !== null };
+      return { report: { name, outcome: action.outcome, detail: action.detail }, lines: gated([header, ...execution, ...action.restore]), continues, conditional: gate !== null, check: action.check };
     }
     const sparse = isCheckoutStep(step) ? sparseCheckout(step, [...state.around.before, ...state.around.after], state.ctx) : null;
     const mapped = mapAction(usesText, inputs, state.ctx, unknownInputs, sparse);
     if (mapped.outcome === "skipped")
-      return skip(mapped.detail);
+      return skip(sending ? NEVER_SENDS : mapped.detail);
     if (!mapped.command)
-      return { report: { name, outcome: "mapped", detail: mapped.detail }, lines: gated([`echo ${sq(`[openci] step ${n}: ${name} - ${mapped.detail}`)}`, ...success]), continues, conditional: gate !== null };
+      return { report: { name, outcome: "mapped", detail: mapped.detail }, lines: gated([`echo ${sq(`[openci] step ${n}: ${name} - ${mapped.detail}`)}`, ...success]), continues, conditional: gate !== null, check: false };
     state.gaps.own.push(String(n));
     const execution = continues ? [`if { ${mapped.command}; }; then`, ...succeeded, "else", failed, ...mark("failure", "success"), "fi"] : [`{ ${mapped.command}; } || ${fail}`, ...success];
-    return { report: { name, outcome: "mapped", detail: mapped.detail }, lines: gated([header, ...execution]), continues, conditional: gate !== null };
+    return { report: { name, outcome: "mapped", detail: mapped.detail }, lines: gated([header, ...execution]), continues, conditional: gate !== null, check: false };
   }
   if (run === null)
     return skip("neither run nor uses");
   const shell = interpolate(asText(step.shell) ?? defaults.shell ?? "", lookup).trim().toLowerCase();
   if (shell !== "" && shell !== "bash" && shell !== "sh")
-    return skip(`unsupported shell ${oneLine2(shell)}`);
-  if (state.depth > 0 && needsRealSudo(run, shell === "sh" ? "sh" : "bash"))
+    return skip(`unsupported shell ${oneLine(shell)}`);
+  if (state.depth > 0 && needsRealSudo(run))
     return skip("uses sudo in a way the runner cannot carry out");
   const dirText = asText(step["working-directory"]) ?? defaults.dir;
   const dir = dirText === null ? null : workspaceDir(interpolate(dirText, lookup));
@@ -2599,7 +3509,7 @@ function compileOnly(step, n, slot, state, defaults, notes) {
     ...stepEnv.leftOut.map((name) => `unset ${name}`),
     ...exportLines(stepEnv.values),
     ...dir ? [`cd ${sq(dir)}`] : [],
-    interpolate(run, lookup)
+    command
   ].join(`
 `);
   let delimiter = `OPENCI_STEP_${n}`;
@@ -2612,7 +3522,9 @@ function compileOnly(step, n, slot, state, defaults, notes) {
     report: { name, outcome: "run", detail: shell === "" ? "bash" : shell },
     lines: gated([header, `IFS= read -r -d '' step <<'${delimiter}' || true`, body, delimiter, ...execution, "openci_load"]),
     continues,
-    conditional: gate !== null
+    conditional: gate !== null,
+    check: !preparesOnly(step, run),
+    filled
   };
 }
 var PRELUDE = `# One pipe for both streams: the log then shows every line in the order it was written, so a step's output is above the line that ends it.
@@ -2622,15 +3534,15 @@ ${SHELL_HELPERS}
 ${TOOL_HELPERS}
 OPENCI_STEP_OUTCOME=(); OPENCI_STEP_CONCLUSION=(); OPENCI_RUNTIME_VALUES=()
 openci_fail() { echo "[openci] step $1 failed (exit $2)"; exit "$2"; }
-openci_truthy() { case "$1" in Z:|S:|B:0|N:0|N:NaN) return 1 ;; *) return 0 ;; esac; }
+openci_truthy() { case "$1" in Z:|S:|B:0|N:0\\|*|N:nan\\|*) return 1 ;; *) return 0 ;; esac; }
 openci_text() {
   local t="\${1%%:*}" v="\${1#*:}"
-  case "$t" in S|N) printf '%s' "$v" ;; B) [ "$v" = 1 ] && printf 'true' || printf 'false' ;; esac
+  case "$t" in S) printf '%s' "$v" ;; N) printf '%s' "\${v#*|}" ;; B) [ "$v" = 1 ] && printf 'true' || printf 'false' ;; esac
 }
 openci_num() {
   local t="\${1%%:*}" v="\${1#*:}"
   case "$t" in
-    N) printf '%s' "$v" ;;
+    N) printf '%s' "\${v%%|*}" ;;
     B) [ "$v" = 1 ] && printf '1' || printf '0' ;;
     Z) printf '0' ;;
     S)
@@ -2685,13 +3597,41 @@ openci_load() {
     : >"$GITHUB_PATH"
   fi
 }
-sudo() { while [ $# -gt 0 ]; do case "$1" in -E|-n|-H|-S) shift ;; *) break ;; esac; done; if [[ \${1-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then ( while [[ \${1-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "$1"; shift; done; "$@" ); else "$@"; fi; }
-sysctl() { case " $* " in *" -w "*|*=*) echo "[openci] note: sysctl $* ignored (the sandbox cannot change the host kernel)"; return 0 ;; esac; command sysctl "$@"; }
-export -f sudo sysctl
 # The job is uid 0 of a single-id namespace, so tar cannot chown extracted files to their archived owner (EINVAL): keep them ours.
 export TAR_OPTIONS=--no-same-owner
 export RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_NAME=openci RUNNER_TEMP=${RUNNER_TEMP} GITHUB_WORKSPACE=${WORKSPACE} GITHUB_EVENT_NAME=push
 mkdir -p "$RUNNER_TEMP/.openci-bin"
+# sudo and sysctl are files on PATH too: sh, xargs and the repository's own scripts find them, and none installs the real sudo, which
+# cannot work in this namespace of one user. This sudo gives no rights: it only starts the command as the job itself.
+rm -f "$RUNNER_TEMP/.openci-bin/"{sudo,sysctl}
+cat >"$RUNNER_TEMP/.openci-bin/sudo" <<'OPENCI_WRAP'
+#!/bin/bash -p
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -u|-g|--user|--group) [ "\${2-}" = root ] || { echo "sudo: this job has only one user, so OpenCI cannot run a command as '\${2-}'" >&2; exit 1; }; shift 2 ;;
+    --preserve-env|--preserve-env=*|--non-interactive|--set-home|--stdin|--user=root|--group=root) shift ;;
+    --) shift; break ;;
+    -*[!EnHS-]*|--*) echo "sudo: OpenCI has a stand-in for sudo, which does not know the option $1" >&2; exit 1 ;;
+    -?*) shift ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || { echo "sudo: no command given" >&2; exit 1; }
+exec env -- "$@"
+OPENCI_WRAP
+cat >"$RUNNER_TEMP/.openci-bin/sysctl" <<'OPENCI_WRAP'
+#!/bin/bash -p
+case " $* " in *" -w "*|*=*) echo "[openci] note: sysctl $* ignored (the sandbox cannot change the host kernel)"; exit 0 ;; esac
+for real in /usr/sbin/sysctl /sbin/sysctl; do [ ! -x "$real" ] || exec "$real" "$@"; done
+echo "sysctl: command not found" >&2
+exit 127
+OPENCI_WRAP
+chmod +x "$RUNNER_TEMP/.openci-bin/"{sudo,sysctl}
+# Also where GitHub has sudo: a step or script may replace PATH. The first copy stays in front of a real one that apt may install here.
+openci_system=/usr/bin
+for openci_tool in sudo sysctl; do
+  if [ -w "$openci_system" ] && [ ! -e "$openci_system/$openci_tool" ]; then cp "$RUNNER_TEMP/.openci-bin/$openci_tool" "$openci_system/"; fi
+done
 # apt gives its terminal log to a group that is not in this namespace and warns of the failure on every install, so it keeps none.
 if [ -w /etc/apt/apt.conf.d ]; then echo 'Dir::Log::Terminal "/dev/null";' >/etc/apt/apt.conf.d/99openci-log; fi
 # Debian 12 ships ripgrep 13, which exits 2 when its pipe closes early (rg --version | head -1 under pipefail); GitHub's Ubuntu runners ship 14, which does not.
@@ -2737,6 +3677,9 @@ var MAX_ACTION_DEPTH = 3;
 
 class ScriptTooLarge extends Error {
 }
+
+class SendsWithTests extends Error {
+}
 var parsedActions = new WeakMap;
 function actionOf(actions, dir) {
   if (actions === undefined || !Object.hasOwn(actions, dir))
@@ -2757,13 +3700,13 @@ function actionSets(action) {
   return Array.isArray(steps) ? steps.filter((step) => asObj(step)?.if === undefined).flatMap((step) => setsUp(asText(asObj(step)?.uses), asText(asObj(step)?.run))) : [];
 }
 function compileLocalAction(uses, step, n, state, continues, env, notes) {
-  const label = `local action ${oneLine2(uses)}`;
-  const dir = posix.normalize(uses.slice(2)).replace(/\/+$/, "");
-  const action = dir.startsWith("..") ? undefined : actionOf(state.ctx.actions, dir);
+  const label = `local action ${oneLine(uses)}`;
+  const dir = localActionPath(uses);
+  const action = dir === null ? undefined : actionOf(state.ctx.actions, dir);
   const sets = action ? actionSets(action) : [];
   if (state.noActions)
     return { reason: state.noActions, sets };
-  if (action === undefined)
+  if (dir === null || action === undefined)
     return { reason: `${label} has no action.yml`, sets };
   if (action === null)
     return { reason: `${label} has an action.yml the runner cannot parse`, sets };
@@ -2783,6 +3726,7 @@ function compileLocalAction(uses, step, n, state, continues, env, notes) {
   const body = [];
   const innerNotes = [];
   let runsCommand = false;
+  let check = false;
   for (const [index, value] of runs.steps.entries()) {
     const innerStep = asObj(value);
     if (innerStep === null)
@@ -2798,6 +3742,8 @@ function compileLocalAction(uses, step, n, state, continues, env, notes) {
       return { reason: `${label}: step ${index + 1} ${compiled.hold}`, sets, hold: compiled.hold };
     recordStep(inner, innerStep, compiled, slot);
     body.push(...compiled.lines);
+    if (compiled.check)
+      check = true;
     if (compiled.report.outcome === "run" && !gaps.blanked.some(({ step }) => step === `${n}.${index + 1}`))
       runsCommand = true;
   }
@@ -2814,15 +3760,55 @@ function compileLocalAction(uses, step, n, state, continues, env, notes) {
   const fn = `openci_action_${id}`;
   return {
     outcome: runsCommand ? "run" : "mapped",
-    detail: `local composite action ${oneLine2(dir)}`,
+    detail: `local composite action ${oneLine(dir)}`,
     lines: continues ? [...enter, `${fn}() {`, "  :", ...body, "}"] : [...enter, ...body],
     call: continues ? fn : null,
-    restore: [`if [ -n "$${pathVar}_set" ]; then export GITHUB_ACTION_PATH="$${pathVar}"; else unset GITHUB_ACTION_PATH; fi`]
+    restore: [`if [ -n "$${pathVar}_set" ]; then export GITHUB_ACTION_PATH="$${pathVar}"; else unset GITHUB_ACTION_PATH; fi`],
+    check
   };
 }
-function deriveJob(candidate, ctx, noActions) {
-  const { file, id, job, workflow } = candidate;
-  const matrix = firstMatrix(job);
+function isDeployment(id, job, steps, gaps) {
+  const sends = gaps.leftOut.some(({ pushes }) => pushes !== undefined);
+  const environment = job.environment !== undefined && job.environment !== null;
+  if (!sends && (!environment || gaps.leftOut.length > 0))
+    return false;
+  const running = steps.filter(({ check }) => check).map(({ filled }) => filled);
+  const lostTests = steps.some(({ report, filled }) => report.outcome === "skipped" && ![NEVER_SENDS, CONDITION_FALSE].includes(report.detail) && filled !== undefined && runsTests(filled.command, filled.env));
+  if (!lostTests && running.every((run) => run !== undefined && onlyCarries(run.command, run.env)))
+    return true;
+  return sends && onlyNamedDelivery(id, job) && (environment || !running.some((run) => run === undefined || runsTests(run.command, run.env)));
+}
+function deriveJob(target, ctx, noActions) {
+  try {
+    return compileJob(target, ctx, noActions);
+  } catch (error) {
+    if (error instanceof SendsWithTests)
+      return { derived: null, steps: [], gaps: { leftOut: [], blanked: [], own: [] }, hasCheck: false, delivery: true };
+    throw error;
+  }
+}
+var MAX_NEEDS_OUTPUTS = 6;
+function canHold(guard, lookup, outputs = new Map) {
+  let next = null;
+  const held = condition(guard, (path) => {
+    if (path[0] !== "needs")
+      return lookup(path);
+    if (path.length === 3 && path[2] === "result")
+      return "success";
+    if (path.length !== 4 || path[2] !== "outputs")
+      return UNKNOWN;
+    const name = path.join(".");
+    if (!outputs.has(name))
+      next ??= name;
+    return outputs.get(name) ?? UNKNOWN;
+  });
+  if (held === true || next === null || outputs.size >= MAX_NEEDS_OUTPUTS)
+    return held === true;
+  return ["true", "false"].some((value) => canHold(guard, lookup, new Map([...outputs, [next, value]])));
+}
+function compileJob(target, ctx, noActions) {
+  const { file, id, job, workflow } = target;
+  const matrix = { ...target.matrix };
   const notes = [];
   const state = { matrix, env: {}, masked: new Set, steps: {}, cacheOutputs: {}, stepVars: {}, unsure: new Set, secretInputs: new Set, depth: 0, slots: { next: job.steps.length + 1, bytes: 0 }, gaps: { leftOut: [], blanked: [], own: [] }, around: { before: [], after: [], environment: null }, noActions, ctx };
   const environment = runnerEnvironment(job["runs-on"], lookupFor(state));
@@ -2832,66 +3818,165 @@ function deriveJob(candidate, ctx, noActions) {
   const jobGuard = asText(job.if);
   const lookup = lookupFor(state);
   const forJob = (path) => path[0] === "inputs" || path[0] === "github" && !["workspace", "sha", "repository", "event_name"].includes(path[1]) ? UNKNOWN : lookup(path);
-  if (jobGuard !== null && !condition(jobGuard, forJob))
-    return null;
+  const verdict = jobGuard === null ? true : condition(jobGuard, forJob);
+  const gated = verdict === null && canHold(jobGuard, forJob);
+  if (!verdict && !gated)
+    return { derived: null, steps: [], gaps: { leftOut: [], blanked: [], own: [] }, hasCheck: false };
   const defaultsOf = (owner) => asObj(asObj(owner.defaults)?.run) ?? {};
   const merged = { ...defaultsOf(workflow), ...defaultsOf(job) };
   const defaults = { shell: asText(merged.shell), dir: asText(merged["working-directory"]) };
   const steps = [];
   const body = [];
+  const compiledSteps = [];
+  let hasCheck = false;
   job.steps.forEach((value, index) => {
     const step = asObj(value);
     const n = index + 1;
     const all = job.steps;
     state.around = { before: all.slice(0, index), after: all.slice(n), environment };
-    const compiled = step ? compileStep(step, n, n, state, defaults, notes) : { report: { name: `step ${n}`, outcome: "skipped", detail: "not a mapping" }, lines: [`echo '[openci] step ${n}: skipped: not a mapping'`], continues: false, conditional: false };
+    const compiled = step ? compileStep(step, n, n, state, defaults, notes) : { report: { name: `step ${n}`, outcome: "skipped", detail: "not a mapping" }, lines: [`echo '[openci] step ${n}: skipped: not a mapping'`], continues: false, conditional: false, check: false };
     steps.push({ index: n, ...compiled.report });
+    compiledSteps.push(compiled);
     body.push(...compiled.lines);
+    if (compiled.check)
+      hasCheck = true;
     if (step)
       recordStep(state, step, compiled, n);
     if (compiled.hold !== undefined)
       state.held ??= `step ${n}, which ${compiled.hold}`;
   });
+  if (isDeployment(id, job, compiledSteps, state.gaps))
+    return { derived: null, steps, gaps: state.gaps, hasCheck, delivery: true };
   if (!steps.some((step) => step.outcome === "run"))
-    return null;
-  const label = oneLine2(asText(job.name) ?? id);
-  const where = oneLine2(file);
-  const jobId = oneLine2(id);
-  const pickedMatrix = Object.entries(matrix).flatMap(([key, value]) => typeof value === "string" ? [`${oneLine2(key)}=${oneLine2(value)}`] : []);
+    return { derived: null, steps, gaps: state.gaps, hasCheck };
+  const label = oneLine(asText(job.name) ?? id);
+  const where = oneLine(file);
+  const jobId = oneLine(id);
+  const pickedMatrix = Object.entries(matrix).flatMap(([key, value]) => {
+    const text = scalarText(value);
+    return text === null ? [] : [`${oneLine(key)}=${oneLine(text)}`];
+  });
   const script = [
     comment(`openci: derived from ${where}, job ${jobId} (${label})`),
     ...pickedMatrix.length > 0 ? [comment(`matrix: ${pickedMatrix.join(", ")}`)] : [],
-    ...notes.map((note) => comment(oneLine2(note))),
+    ...notes.map((note) => comment(oneLine(note))),
     PRELUDE,
     ...steps.some(({ detail }) => detail === SPARSE_DETAIL) ? [SPARSE_HELPER] : [],
-    `export GITHUB_SHA=${sq(ctx.sha)} GITHUB_REPOSITORY=${sq(ctx.repository)}${environment ? ` RUNNER_ENVIRONMENT=${environment}` : ""}`,
+    `export GITHUB_SHA=${sq(ctx.sha)} GITHUB_REPOSITORY=${sq(ctx.repository)}${ctx.event ? ` GITHUB_EVENT_NAME=${sq(ctx.event.name)} GITHUB_HEAD_REF=${sq(ctx.event.headRef)} GITHUB_BASE_REF=${sq(ctx.event.baseRef)}` : ""}${environment ? ` RUNNER_ENVIRONMENT=${environment}` : ""}`,
     ...exportLines(state.env),
     `echo ${sq(`[openci] derived from ${where}, job ${jobId} (${label}): ${steps.length} steps`)}`,
+    ...gated ? [`echo ${sq(`[openci] note: GitHub runs this job only when an earlier job says so (${oneLine(jobGuard)}). OpenCI does not run that job, so it cannot know and ran this one`)}`] : [],
     ...body,
     "echo '[openci] all steps finished'",
     ""
   ].join(`
 `);
-  return Buffer.byteLength(script) > MAX_DERIVED_BYTES ? null : { file, job: id, script, steps, gaps: state.gaps };
+  return Buffer.byteLength(script) > MAX_DERIVED_BYTES ? { derived: null, steps, gaps: state.gaps, hasCheck } : { derived: { file, job: id, script, steps, gaps: state.gaps, ...gated ? { gated } : {} }, steps, gaps: state.gaps, hasCheck };
 }
-function deriveFromSources(sources, ctx) {
-  for (const candidate of collectCandidates(sources)) {
-    for (const noActions of [undefined, "local actions are left out: the job cannot be derived with them (script size limit)"]) {
-      try {
-        const derived = deriveJob(candidate, ctx, noActions);
-        if (derived)
-          return derived;
-      } catch {
-        continue;
-      }
+var NO_ACTIONS = "local actions are left out: the job cannot be derived with them (script size limit)";
+function analyzeJob(target, ctx) {
+  const always = { ...target, job: { ...target.job, if: true } };
+  let first = null;
+  for (const noActions of [undefined, NO_ACTIONS]) {
+    try {
+      const result = deriveJob(always, ctx, noActions);
+      if (result.derived || result.delivery)
+        return result;
+      first ??= result;
+    } catch {
+      continue;
     }
   }
-  return null;
+  return first ?? { derived: null, steps: [], gaps: { leftOut: [], blanked: [], own: [] }, hasCheck: false };
+}
+function stepCommands(script) {
+  const start = script.indexOf(`
+echo '[openci] derived from `);
+  if (start < 0)
+    return null;
+  const parts = [];
+  let mapped = [];
+  let step = null;
+  for (const line of script.slice(start).split(`
+`)) {
+    if (step === null) {
+      const end = /^IFS= read -r -d '' step <<'(OPENCI_STEP_[\w.]+)' \|\| true$/.exec(line)?.[1];
+      if (end === undefined)
+        mapped.push(line);
+      else
+        step = { end, lines: [] };
+    } else if (line === step.end) {
+      parts.push(mapped.join(`
+`), step.lines.join(`
+`));
+      mapped = [];
+      step = null;
+    } else
+      step.lines.push(line);
+  }
+  return [...parts, mapped.join(`
+`)].flatMap(shellCommands);
+}
+var FURTHER_COMBOS_CHARS = 1e6;
+var OTHER_PROJECTS = /external|downstream|ecosystem|third[-_ ]?party/i;
+var DOCKER = /^(?:docker|docker-compose|podman)$/;
+var programs = (script) => (stepCommands(script) ?? []).map(([program]) => posix.basename(program));
+var tests = (script) => (stepCommands(script) ?? []).some(isTestCommand);
+function worthRunning({ file, id, job }, { script, steps }) {
+  if (isDeliveryJob(id, job) || steps.some(({ detail }) => detail === NEVER_SENDS))
+    return false;
+  if (OTHER_PROJECTS.test(`${posix.basename(file)} ${id} ${asText(job.name) ?? ""}`) || programs(script).some((program) => DOCKER.test(program)))
+    return false;
+  return !job.steps.some((step) => /docker/i.test(asText(asObj(step)?.uses) ?? "")) && tests(script);
+}
+function deriveFromSources(sources, ctx) {
+  let left = FURTHER_COMBOS_CHARS;
+  let gate = null;
+  let gated = null;
+  for (const candidate of collectCandidates(sources)) {
+    const readsNeeds = READS_NEEDS.test(asText(candidate.job.if) ?? "");
+    if (gate !== null && (gated !== null || !readsNeeds))
+      continue;
+    if (readsNeeds && (left -= JSON.stringify(candidate.job).length) < 0)
+      continue;
+    const size = candidate.combos.length > 1 ? JSON.stringify(candidate.job).length : 0;
+    for (const { matrix, index } of candidate.combos) {
+      const { derived, delivery } = deriveCombo({ ...candidate, matrix }, ctx);
+      if (derived?.gated) {
+        if (gated === null && worthRunning(candidate, derived))
+          gated = { ...derived, combo: index };
+      } else if (derived && gate === null) {
+        if (!gateOnly(candidate.job, candidate.workflow))
+          return { ...derived, combo: index };
+        gate = { ...derived, combo: index };
+      }
+      if (derived || !delivery || (left -= size) < 0)
+        break;
+    }
+  }
+  return gate && (gated ?? gate);
+}
+function deriveCombo(target, ctx) {
+  for (const noActions of [undefined, NO_ACTIONS]) {
+    try {
+      const result = deriveJob(target, ctx, noActions);
+      if (result.derived || result.delivery)
+        return result;
+    } catch {
+      continue;
+    }
+  }
+  return { derived: null };
+}
+function hasDeployment(sources, ctx) {
+  return collectCandidates(sources).some(({ combos, ...candidate }) => analyzeJob({ ...candidate, matrix: combos[0].matrix }, ctx).delivery);
 }
 var OTHER_LOCAL_ACTION = /\buses:\s*['"]?\.\/(?!\.github\/)/;
+function hasOtherLocalAction(srcDir, files) {
+  return files.filter(({ path }) => WORKFLOW_PATH.test(path)).some(({ path }) => OTHER_LOCAL_ACTION.test(readTreeText(srcDir, path, MAX_WORKFLOW_BYTES) ?? ""));
+}
 function deriveSparseWorkflow(srcDir, files, ctx) {
-  const workflows = files.filter(({ path }) => WORKFLOW_PATH.test(path));
-  if (workflows.some(({ path }) => OTHER_LOCAL_ACTION.test(readTreeText(srcDir, path, MAX_WORKFLOW_BYTES) ?? "")))
+  if (hasOtherLocalAction(srcDir, files))
     return null;
   const derived = deriveWorkflowCommand(srcDir, files, { ...ctx, sparse: true });
   if (!derived?.steps.some(({ detail }) => detail === SPARSE_DETAIL))
@@ -2909,14 +3994,17 @@ function workflowSources(srcDir, files) {
   }
   return sources;
 }
-function deriveWorkflowCommand(srcDir, files, ctx) {
+function workflowActions(srcDir, files) {
   const actions = {};
   for (const { path } of files.filter(({ path }) => ACTION_PATH.test(path)).slice(0, MAX_WORKFLOW_FILES)) {
     const text = readTreeText(srcDir, path, MAX_WORKFLOW_BYTES);
     if (text !== null)
       actions[posix.dirname(path)] = text;
   }
-  return deriveFromSources(workflowSources(srcDir, files), { ...ctx, actions });
+  return actions;
+}
+function deriveWorkflowCommand(srcDir, files, ctx) {
+  return deriveFromSources(workflowSources(srcDir, files), { ...ctx, actions: workflowActions(srcDir, files) });
 }
 
 // runner/src/command.ts
@@ -2985,7 +4073,7 @@ function chooseCommand(srcDir, files, callerCommand) {
 function deriveCommand(srcDir, files, ctx) {
   const workflow = deriveWorkflowCommand(srcDir, files, ctx);
   if (workflow)
-    return { script: workflow.script, job: { file: workflow.file, id: workflow.job }, gaps: workflow.gaps };
+    return { script: workflow.script, job: { file: workflow.file, id: workflow.job, combo: workflow.combo }, gaps: workflow.gaps };
   const detected = detectCommand(files, (path, maxBytes) => readTreeText(srcDir, path, maxBytes));
   return detected && { script: detected.script, job: null, gaps: null };
 }
@@ -3012,7 +4100,7 @@ var MAX_COMPONENT = 255;
 var MAX_LINK_HOPS = 40;
 var MAX_LINK_STEPS = 4096;
 var MAX_PATH = 1024;
-var MAX_DEPTH2 = 64;
+var MAX_DEPTH3 = 64;
 var PER_ENTRY_TAR_OVERHEAD = 3 * BLOCK + BLOCK;
 var unpackedCap = (limits) => `${TOO_LARGE} more than ${megabytes(limits.maxUnpackedBytes)} MB unpacked, over the unpacked limit`;
 function cString(buf) {
@@ -3071,7 +4159,7 @@ function splitEntryPath(raw, isDir) {
   const parts = raw.split("/");
   if (isDir && parts[parts.length - 1] === "")
     parts.pop();
-  if (parts.length > MAX_DEPTH2)
+  if (parts.length > MAX_DEPTH3)
     throw new ArchiveError("archive path too deep");
   for (const part of parts) {
     if (part === "" || part === "." || part === ".." || part.length > MAX_COMPONENT) {
@@ -4060,6 +5148,7 @@ Acquire::https::Proxy "${PROXY_URL}";
 ` : "";
   writeFileSync(join4(etc, "apt/apt.conf.d/99openci"), `${proxyConf}APT::Sandbox::User "root";
 Acquire::Retries "3";
+APT::Get::Assume-Yes "true";
 `);
   const caBundle = HOST_CA_BUNDLES.find((path) => existsSync3(path));
   if (caBundle) {
@@ -4885,6 +5974,90 @@ async function runCommandJob(cfg, job) {
   }
 }
 
+// runner/src/job-input.ts
+import { createHash } from "crypto";
+class JobInputError extends Error {
+}
+var MAX_JOB_B64_CHARS = 32768;
+var KEYS = new Set(["file", "job", "matrix", "event"]);
+var EVENT_KEYS = new Set(["name", "action", "headRef", "baseRef"]);
+var isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+var hasNul = (text) => text.includes("\x00");
+function validateMatrix(value) {
+  if (!isObject(value))
+    throw new JobInputError("job_b64 matrix must be an object");
+  return value;
+}
+function validateEvent(value) {
+  if (!isObject(value))
+    throw new JobInputError("job_b64 event must be an object");
+  const keys = Object.keys(value);
+  if (keys.length !== EVENT_KEYS.size || keys.some((key) => !EVENT_KEYS.has(key))) {
+    throw new JobInputError("job_b64 event must have exactly name, action, headRef and baseRef");
+  }
+  const { name, action, headRef, baseRef } = value;
+  if (typeof name !== "string" || !EVENTS.includes(name))
+    throw new JobInputError('job_b64 event name must be "pull_request" or "push"');
+  for (const [key, text] of Object.entries({ action, headRef, baseRef })) {
+    if (typeof text !== "string")
+      throw new JobInputError(`job_b64 event ${key} must be a string`);
+    if (hasNul(text))
+      throw new JobInputError(`job_b64 event ${key} must not contain NUL`);
+  }
+  return { name, action, headRef, baseRef };
+}
+function decodeJobB64(b64) {
+  if (b64 === undefined || b64 === "")
+    return null;
+  if (b64.length > MAX_JOB_B64_CHARS)
+    throw new JobInputError(`job_b64 must be at most ${MAX_JOB_B64_CHARS} base64 characters`);
+  if (b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64))
+    throw new JobInputError("job_b64 is not valid base64");
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(b64, "base64"));
+  } catch {
+    throw new JobInputError("job_b64 is not valid UTF-8");
+  }
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    throw new JobInputError("job_b64 is not valid JSON");
+  }
+  if (!isObject(doc))
+    throw new JobInputError("job_b64 must be a JSON object");
+  const keys = Object.keys(doc);
+  if (keys.length !== KEYS.size || keys.some((key) => !KEYS.has(key))) {
+    throw new JobInputError("job_b64 must have exactly file, job, matrix and event");
+  }
+  const { file, job, matrix, event } = doc;
+  if (typeof file !== "string" || !WORKFLOW_PATH.test(file) || hasNul(file)) {
+    throw new JobInputError("job_b64 file must be a .github/workflows/*.yml or *.yaml path");
+  }
+  if (typeof job !== "string" || job === "" || hasNul(job))
+    throw new JobInputError("job_b64 job must be a non-empty string");
+  return { file, job, matrix: validateMatrix(matrix), event: validateEvent(event) };
+}
+function canonicalValue(value) {
+  if (Array.isArray(value))
+    return value.map(canonicalValue);
+  if (value !== null && typeof value === "object") {
+    const object = value;
+    return Object.fromEntries(Object.keys(object).sort().map((key) => [key, canonicalValue(object[key])]));
+  }
+  return value;
+}
+function canonicalMatrix(matrix) {
+  return JSON.stringify(canonicalValue(matrix));
+}
+function runJobKey(workflowFile, jobId, matrix) {
+  return JSON.stringify([workflowFile, jobId, canonicalValue(matrix)]);
+}
+function jobKeyHash(workflowFile, jobId, matrix) {
+  return createHash("sha256").update(runJobKey(workflowFile, jobId, matrix), "utf8").digest("hex");
+}
+
 // runner/src/scan.ts
 import { closeSync as closeSync3, fstatSync, openSync as openSync3, readFileSync as readFileSync5, readSync } from "fs";
 import { basename as basename2, extname, join as join6 } from "path";
@@ -5075,6 +6248,133 @@ function scanTree(root, files) {
   return findings;
 }
 
+// runner/src/test-evidence.ts
+function hasTestCommand(commands) {
+  return (stepCommands(commands) ?? shellCommands(commands)).some(isTestCommand);
+}
+var MAX_FILES = 80;
+var MAX_FILE_BYTES = 64 * 1024;
+var PYTHON_TOOL = /^(?:pytest|nose|hypothesis)(?:\.|$)/;
+var PYTHON_BLANK = /(?:\s|;|#[^\n]*)*/y;
+var PYTHON_TEXT = /[rRuU]?(?:"""[\s\S]*?"""|'''[\s\S]*?'''|"[^"\n]*"|'[^'\n]*')/y;
+var PYTHON_IMPORT = /import[ \t]+([\w., \t]+)|from[ \t]+([\w.]+)[ \t]+import\b(?:[ \t]*\([^)]*\)|[^\n;#]*)/y;
+var NODE_TOOL = /^(?:vitest|jest|@jest\/globals|mocha|chai|ava|tape|tap|uvu|jasmine|@playwright\/test|bun:test)(?:\/|$)/;
+var NODE_BLANK = /(?:\s|;|\/\/[^\n]*|\/\*[\s\S]*?\*\/|#![^\n]*|"use strict"|'use strict')*/y;
+var NODE_IMPORT = /import\b([^'"\x60;()]*)(['"])([^'"\n]+)\2|(?:const|let|var)\s([\w$\s{},:]+)=\s*require\(\s*(['"])([^'"\n]+)\5\s*\)(?:\.\w+)*/y;
+var NODE_GLOBAL = /(describe|it|test|jest)(?:\.\w+)*\(/y;
+var take = (pattern, text, at) => {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+};
+function pythonTool(text) {
+  for (let at = 0;; ) {
+    at += take(PYTHON_BLANK, text, at)?.[0].length ?? 0;
+    const found = take(PYTHON_IMPORT, text, at) ?? take(PYTHON_TEXT, text, at);
+    if (found === null)
+      return null;
+    const tool = (found[1] ?? found[2] ?? "").split(",").map((name) => name.trim().split(/\s/)[0]).find((name) => PYTHON_TOOL.test(name));
+    if (tool !== undefined)
+      return tool.split(".")[0];
+    at += found[0].length;
+  }
+}
+function nodeTool(text) {
+  let bound = "";
+  for (let at = 0;; ) {
+    at += take(NODE_BLANK, text, at)?.[0].length ?? 0;
+    const found = take(NODE_IMPORT, text, at);
+    if (found === null) {
+      const name = take(NODE_GLOBAL, text, at)?.[1];
+      return name !== undefined && !bound.split(/[^\w$]+/).includes(name) ? name : null;
+    }
+    const names = found[1] ?? found[4];
+    const module = found[3] ?? found[6];
+    if (NODE_TOOL.test(module) && !/^\s*type\b/.test(names))
+      return module.split("/").slice(0, module.startsWith("@") ? 2 : 1).join("/");
+    bound += names.trim() === "" ? " describe it test jest " : ` ${names} `;
+    at += found[0].length;
+  }
+}
+function templateCanTest(plan, files, read) {
+  if (plan.ecosystem === "go")
+    return true;
+  const paths = files.map(({ path }) => path).sort();
+  const template = plan.ecosystem === "python" ? pythonFiles(paths, read) : nodeFiles(paths, read);
+  return !paths.filter(template.runs).slice(0, MAX_FILES).some(template.fails);
+}
+function pythonFiles(paths, read) {
+  const all = new Set(paths);
+  const starts = pythonTestDirs(paths.map((path) => ({ path })));
+  const inRepository = (tool) => ["", "src/", "tests/"].some((dir) => all.has(`${dir}${tool}.py`) || paths.some((path) => path.startsWith(`${dir}${tool}/`)));
+  return {
+    runs: (path) => {
+      const parts = path.split("/");
+      return starts.includes(parts[0]) && /^test\w*\.py$/.test(parts.at(-1)) && parts.slice(1, -1).every((_, i) => all.has([...parts.slice(0, i + 2), "__init__.py"].join("/")));
+    },
+    fails: (path) => {
+      const tool = pythonTool(read(path, MAX_FILE_BYTES) ?? "");
+      return tool !== null && !inRepository(tool);
+    }
+  };
+}
+function nodeFiles(paths, read) {
+  const all = new Set(paths);
+  const installed = new Set(paths.filter((path) => path.includes("node_modules/")).map((path) => path.slice(0, path.indexOf("node_modules/"))));
+  const inRepository = (path, tool) => {
+    const parts = path.split("/");
+    return parts.some((_, i) => {
+      const dir = parts.slice(0, i).map((part) => `${part}/`).join("");
+      if (installed.has(dir))
+        return true;
+      const manifest = all.has(`${dir}package.json`) ? read(`${dir}package.json`, MAX_FILE_BYTES) : null;
+      return [...(manifest ?? "").matchAll(/"name"\s*:\s*"([^"]+)"/g)].some(([, name]) => name === tool);
+    });
+  };
+  return {
+    runs: (path) => !/(?:^|\/)(?:\.|node_modules\/)/.test(path) && /(?:^|\/)(?:test\/.+|[^/]+[._-]test|test-[^/]+|test)\.[cm]?[jt]s$/.test(path),
+    fails: (path) => {
+      const tool = nodeTool(read(path, MAX_FILE_BYTES) ?? "");
+      return tool !== null && !inRepository(path, tool);
+    }
+  };
+}
+
+// runner/src/workflow-jobs.ts
+function expressionLookup(matrix, ctx) {
+  return (path) => {
+    if (path[0] === "matrix")
+      return matrixValue(matrix, path.slice(1));
+    if (path[0] === "github")
+      return githubValue(ctx, path.slice(1));
+    return UNKNOWN;
+  };
+}
+function matrixValueTexts(value) {
+  if (value === null)
+    return [];
+  const text = asText(value);
+  if (text !== null)
+    return text === "" ? [] : [text];
+  if (Array.isArray(value))
+    return value.flatMap(matrixValueTexts);
+  return Object.values(value).flatMap(matrixValueTexts);
+}
+function readsMatrixContext(raw) {
+  return templateSources(raw).some((source) => /\bmatrix\b/.test(withoutQuotedLiterals(source)));
+}
+function jobEntryName(record, matrix, shown, ctx) {
+  const built = (name) => name.length > 100 ? `${name.slice(0, 97)}...` : name;
+  const values = Object.values(shown).flatMap(matrixValueTexts);
+  const suffix = values.length > 0 ? ` (${values.join(", ")})` : "";
+  const raw = asText(record.job.name);
+  if (raw !== null && raw.trim() !== "") {
+    const name = interpolate(raw, expressionLookup(matrix, ctx)).trim();
+    const base = name !== "" ? name : record.id;
+    return readsMatrixContext(raw) ? base : built(`${base}${suffix}`);
+  }
+  return built(`${record.id}${suffix}`);
+}
+
 // runner/src/batch-job.ts
 var BATCH_USAGE = "usage: bun src/batch.ts owner/repo SHA timeoutSec";
 function parseBatchArgs(argv, maxTimeoutSec) {
@@ -5090,6 +6390,7 @@ function testTimeoutSec(requestedSec, jobBudgetSec, elapsedSec) {
   return jobBudgetSec > 0 ? Math.min(requestedSec, Math.floor(jobBudgetSec - elapsedSec)) : requestedSec;
 }
 var NO_LAYOUT = "no-tests: nothing to run. Add .openci.yml with `command: <shell command>` at the repository root (auto-detection needs go.mod, package.json/Python tests, a Makefile test target, or a repo workflow)";
+var ONLY_SENDING = "no-tests: nothing was run: these workflows only deploy, publish or release, which OpenCI never does. To run tests, add .openci.yml with `command: <shell command>` at the repository root";
 var GO_REFUSAL_HINT = /module lookup disabled by GOPROXY=off|missing go\.sum entry|requires go >= /;
 var GO_PROBE_OFFLINE = /^ERR:"(?:[A-Za-z0-9][A-Za-z0-9._~!/-]*@v[0-9][^\s:"]*: )?(?:module lookup disabled by GOPROXY=off|missing go\.sum entry (?:for (?:module|go\.mod file)|needed to verify package)\b)/m;
 var GO_PROBE_FILTER = `{{if .Error}}ERR:{{printf "%q" .Error.Err}}
@@ -5123,8 +6424,13 @@ async function goProbeRefusal(sandbox, plan, job, startedAt) {
 var NEEDS_BIGGER = "no supported test layout: needs a bigger runner (the build ran out of memory on this one)";
 var GB = 1024 ** 3;
 var RUST_COMMAND = /\b(?:cargo|rustup)\b/;
+var RUST_PROGRAM = /^(?:.*\/bin\/)?(?:cargo|rustup)$/;
+var RUSTUP_INSTALLER = /^https:\/\/sh\.rustup\.rs\b/;
+var STARTS_ANOTHER = /^(?:sudo|env|exec|time|timeout|nice|nohup|xargs|xvfb-run|nix|mise|docker)$/;
+var callsRust = ([program, ...args]) => RUST_PROGRAM.test(program) || STARTS_ANOTHER.test(program) && args.some((word) => RUST_PROGRAM.test(word)) || /^(?:curl|wget)$/.test(program) && args.some((word) => RUSTUP_INSTALLER.test(word)) || /^(?:ba)?sh$/.test(program) && args.some((word, i) => /^-\w*c$/.test(args[i - 1] ?? "") && shellCommands(word).some(callsRust));
+var runsRust = (command) => stepCommands(command)?.some(callsRust) ?? RUST_COMMAND.test(command);
 function requiredDiskBytes(command, files, sourceBytes) {
-  const rust = RUST_COMMAND.test(command) || files.some(({ path }) => path === "Cargo.toml");
+  const rust = runsRust(command) || files.some(({ path }) => path === "Cargo.toml");
   return 2 * GB + 2 * sourceBytes + (rust ? 8 * GB : 0);
 }
 var NOT_ENOUGH_DISK = "not enough free disk on this OpenCI runner";
@@ -5177,6 +6483,69 @@ async function runProject(cfg, plan, root, job) {
   }
   return result;
 }
+var clipText = (value, max) => Array.from(value.replace(/[\s\p{C}]+/gu, " ").trim()).slice(0, max).join("");
+var shown = (value) => JSON.stringify(clipText(value, 80));
+function deriveGivenJob(srcDir, files, input, ctx) {
+  if (!files.some(({ path }) => path === input.file)) {
+    return { ok: false, message: `job_b64: workflow file ${shown(input.file)} is not in the commit` };
+  }
+  const file = shown(input.file);
+  const jobId = shown(input.job);
+  const noScript = (detail = "") => ({ ok: false, message: `job_b64: no script could be derived for job ${jobId} in ${file}${detail}` });
+  const text = readTreeText(srcDir, input.file, MAX_WORKFLOW_BYTES);
+  if (text === null)
+    return noScript(": workflow file is too large");
+  let workflow;
+  try {
+    workflow = asObj(parseYaml(text));
+  } catch {
+    return noScript(": workflow file could not be read");
+  }
+  if (!workflow)
+    return noScript(": workflow file is not a mapping");
+  const jobs = asObj(workflow.jobs);
+  if (!jobs || !Object.hasOwn(jobs, input.job)) {
+    return { ok: false, message: `job_b64: job ${jobId} is not in ${file}` };
+  }
+  const job = asObj(jobs[input.job]);
+  if (!job)
+    return noScript(": job is not a mapping");
+  const plan = matrixPlan(job, matrixBudget());
+  if (plan.kind === "too-large") {
+    return { ok: false, message: `job_b64: matrix for job ${jobId} in ${file} is too large to expand` };
+  }
+  if (plan.kind === "invalid")
+    return noScript(`: ${plan.reason}`);
+  const wanted = canonicalMatrix(input.matrix);
+  const index = plan.combos.findIndex((combo) => canonicalMatrix(combo) === wanted);
+  if (index < 0) {
+    return { ok: false, message: `job_b64: matrix ${clipText(wanted, 120)} is not a combination of job ${jobId} in ${file}` };
+  }
+  const matrix = plan.combos[index];
+  const shownValues = plan.shown[index] ?? matrix;
+  const analysis = analyzeJob({ file: input.file, id: input.job, job, workflow, matrix }, { ...ctx, actions: workflowActions(srcDir, files) });
+  if (analysis.delivery)
+    return { ok: false, message: ONLY_SENDING };
+  if (!analysis.derived)
+    return noScript();
+  let name;
+  try {
+    name = jobEntryName({ id: input.job, job }, matrix, shownValues, ctx);
+  } catch {
+    name = input.job;
+  }
+  return { ok: true, run: { derived: analysis.derived, matrix, name } };
+}
+function jobScope(run) {
+  return {
+    ran: clipScopeName(run.name) || clipScopeName(run.derived.job) || "job",
+    jobs: 1,
+    total: 1,
+    more: false,
+    notRun: [],
+    jobKey: jobKeyHash(run.derived.file, run.derived.job, run.matrix)
+  };
+}
 async function runBatchJob(cfg, req, signal) {
   let jobDir;
   let scanNote = "";
@@ -5195,7 +6564,7 @@ async function runBatchJob(cfg, req, signal) {
     const srcDir = join7(dir, "src");
     const fetchSignal = signal && budget?.signal ? AbortSignal.any([signal, budget.signal]) : signal ?? budget?.signal;
     const source = { sha: req.ref.sha, repository: `${req.ref.owner}/${req.ref.name}` };
-    let sparse = null;
+    let script = null;
     const choose = (files, job, own) => {
       const sources = workflowSources(srcDir, files);
       const unread = files.filter(({ path }) => WORKFLOW_PATH.test(path)).length > sources.length;
@@ -5203,13 +6572,24 @@ async function runBatchJob(cfg, req, signal) {
     };
     const isSparse = () => {
       const early = listTree(srcDir);
+      if (req.job) {
+        if (hasOtherLocalAction(srcDir, early))
+          return false;
+        const result = deriveGivenJob(srcDir, early, req.job, { ...source, event: req.job.event, sparse: true });
+        if (!result.ok || !result.run.derived.steps.some(({ detail }) => detail === SPARSE_DETAIL))
+          return false;
+        script = result.run.derived.script;
+        gaps = result.run.derived.gaps;
+        chosen = jobScope(result.run);
+        return true;
+      }
       const derived = !req.command && !early.some(({ path }) => path === OPENCI_YML) ? deriveSparseWorkflow(srcDir, early, source) : null;
       if (derived) {
-        sparse = derived.script;
+        script = derived.script;
         gaps = derived.gaps;
-        choose(early, { file: derived.file, id: derived.job }, "");
+        choose(early, { file: derived.file, id: derived.job, combo: derived.combo }, "");
       }
-      return sparse !== null;
+      return script !== null;
     };
     try {
       await fetchArchive(cfg, req.ref, srcDir, fetchSignal, cfg.proxy === null ? undefined : isSparse);
@@ -5218,7 +6598,7 @@ async function runBatchJob(cfg, req, signal) {
         return noted(budgetSpent(cfg.jobBudgetSec, elapsedSec(), "downloading and unpacking"));
       throw e;
     }
-    if (sparse !== null) {
+    if (script !== null) {
       rmSync2(srcDir, { recursive: true, force: true });
       mkdirSync4(srcDir, { mode: 448 });
     }
@@ -5226,20 +6606,30 @@ async function runBatchJob(cfg, req, signal) {
     const findings = scanTree(srcDir, files);
     scanNote = findings.length > 0 ? `[openci-runner] policy scan findings (recorded, not blocking): ${findings.map((f) => `${f.rule} in ${f.path}`).join("; ")}
 ` : "";
-    const explicit = sparse ?? chooseCommand(srcDir, files, req.command);
+    if (req.job && script === null) {
+      const given = deriveGivenJob(srcDir, files, req.job, { ...source, event: req.job.event });
+      if (!given.ok)
+        throw new Error(given.message);
+      script = given.run.derived.script;
+      gaps = given.run.derived.gaps;
+      chosen = jobScope(given.run);
+    }
+    const explicit = script ?? chooseCommand(srcDir, files, req.command);
     const detected = explicit === null ? detectProject(files) : null;
     const goOnline = detected?.ecosystem === "go" && cfg.proxy !== null && files.some(({ path }) => path === "go.sum") && !files.some(({ path }) => path === "vendor/modules.txt");
     const plan = goOnline ? null : detected;
-    const derive = () => {
+    const derive = (fits = () => true) => {
       const derived = deriveCommand(srcDir, files, source);
-      if (derived)
-        choose(files, derived.job, "OpenCI's own test command");
-      gaps = derived?.gaps ?? null;
-      return derived?.script ?? null;
+      if (derived === null || !fits(derived))
+        return null;
+      choose(files, derived.job, "OpenCI's own test command");
+      gaps = derived.gaps;
+      return derived.script;
     };
     if (explicit === null)
       choose(files, null, "OpenCI's own test command");
-    const command = explicit ?? (plan && !plan.preferDerived ? null : derive() ?? (goOnline ? "go test ./..." : null));
+    const beforeTemplate = (plan) => cfg.proxy === null ? null : derive(({ script, job }) => job !== null && (hasTestCommand(script) || !templateCanTest(plan, files, (path, maxBytes) => readTreeText(srcDir, path, maxBytes))));
+    const command = explicit ?? (plan && !plan.preferDerived ? beforeTemplate(plan) : derive() ?? (goOnline ? "go test ./..." : null));
     const inCommandMode = async (command, timeoutSec) => {
       const free = freeDiskBytes(cfg.workDir);
       const needed = requiredDiskBytes(command, files, files.reduce((sum, { path }) => sum + statSync3(join7(srcDir, path)).size, 0));
@@ -5252,7 +6642,7 @@ async function runBatchJob(cfg, req, signal) {
       run = (timeoutSec) => inCommandMode(command, timeoutSec);
     } else {
       if (!plan)
-        return noted(withNote("error", "", NO_LAYOUT));
+        return noted(withNote("error", "", hasDeployment(workflowSources(srcDir, files), { ...source, actions: workflowActions(srcDir, files) }) ? ONLY_SENDING : NO_LAYOUT));
       const root = cfg.runtimes[plan.ecosystem];
       if (!root)
         return noted(withNote("error", "", `${RUNTIME_SPECS[plan.ecosystem].variable} is not set, so ${plan.ecosystem} projects cannot run`));
@@ -5423,8 +6813,12 @@ var report = (result) => Bun.write(Bun.stdout, `${JSON.stringify(result)}
 async function run3() {
   try {
     const cfg = loadBatchConfig(process.env);
-    const req = { ...parseBatchArgs(process.argv.slice(2), cfg.limits.maxTimeoutSec), command: decodeCommandB64(process.env.OPENCI_COMMAND_B64) };
-    return await runBatchJob(cfg, req, shutdown.signal);
+    const args = parseBatchArgs(process.argv.slice(2), cfg.limits.maxTimeoutSec);
+    const command = decodeCommandB64(process.env.OPENCI_COMMAND_B64);
+    const job = decodeJobB64(process.env.OPENCI_JOB_B64);
+    if (command !== null && job !== null)
+      throw new JobInputError("job_b64 and command_b64 cannot both be set");
+    return await runBatchJob(cfg, { ...args, command, job }, shutdown.signal);
   } catch (e) {
     return withNote("error", "", e.message);
   }

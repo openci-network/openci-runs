@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NEEDS_BIGGER, NO_NESTED_SANDBOX, outOfMemory } from "../../../runner/src/batch-job.ts";
+import { DispatchGitHub } from "../../../server/dispatch-github.ts";
 
 const REPORT = join(import.meta.dir, "report.mjs");
 const MARKER = "OPENCI_REPORT:";
@@ -137,4 +139,65 @@ test("the scope is kept whole while the log around it is cut", () => {
     expect(result.log).toContain(CUT);
   }
   expect(runReport("passed", "ok").scope).toBeUndefined();
+});
+
+test("a job scope with jobKey, the longest non-ASCII name and left-out steps fits under the cap with the scope kept whole", () => {
+  const scope = {
+    ran: "😀".repeat(100),
+    jobs: 1,
+    total: 1,
+    more: false,
+    notRun: [],
+    jobKey: "a".repeat(64),
+    tests: 999_999,
+    // As long as gapReport makes them: 800 bytes of steps and one reason of 180 characters.
+    leftOut: Array.from({ length: 4 }, () => "😀".repeat(50)),
+    leftOutTotal: 9_999,
+    notCode: "😀".repeat(180),
+  };
+  const log = "x".repeat(100_000);
+  const result = runResult({ status: "passed", log, scope });
+  expect(Buffer.byteLength(result.line)).toBeLessThanOrEqual(CAP);
+  expect(result.scope).toEqual(scope);
+  expect(result.log).toContain(CUT);
+  expect(result.log.length).toBeGreaterThan(1000);
+});
+
+test("a report with an unknown top-level field still keeps its job scope", () => {
+  const scope = { ran: "test", jobs: 1, total: 1, more: false, notRun: [], jobKey: "b".repeat(64), tests: 1 };
+  const result = runResult({ status: "passed", log: "ok", scope, futureField: { anything: true } } as { status: Status; log: string; scope?: unknown });
+  expect(result.scope).toEqual(scope);
+  expect("futureField" in result).toBe(false);
+});
+
+test("the server receives the jobKey of the report's scope", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs1", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  const scope = { ran: "Test 한글 😀", jobs: 1, total: 1, more: false, notRun: [], jobKey: "c".repeat(64), tests: 3 };
+  const { line } = runResult({ status: "passed", log: "ok", scope });
+  const token = "ghs_installtokenvalue1234567890";
+  const API = "https://api.github.com";
+  const REPO = `${API}/repos/openci-network/openci-runs`;
+  const BLOB = "https://productionresultssa1.blob.core.windows.net/actions-results/job.log?sig=abc";
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const routes: Record<string, () => Response> = {
+    [`POST ${API}/app/installations/7/access_tokens`]: () => json({ token, repositories: [{ full_name: "openci-network/openci-runs" }] }, 201),
+    [`GET ${REPO}/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&exclude_pull_requests=true&per_page=50`]: () =>
+      json({ workflow_runs: [{ id: 900, display_title: "OpenCI r1", event: "workflow_dispatch", head_branch: "main", run_attempt: 1, status: "completed", conclusion: "success", repository: { full_name: "openci-network/openci-runs" } }] }),
+    [`GET ${REPO}/actions/runs/900/attempts/1/jobs?per_page=100`]: () => json({ jobs: [{ id: 555, name: "OpenCI", run_id: 900, run_attempt: 1, status: "completed", conclusion: "success" }] }),
+    [`GET ${REPO}/actions/jobs/555/logs`]: () => new Response(null, { status: 302, headers: { Location: BLOB } }),
+    [`GET ${BLOB}`]: () => new Response(`2026-12-20T10:00:00.1234567Z ${line}\n`),
+  };
+  const dispatcher = new DispatchGitHub({
+    appId: "123",
+    installationId: 7,
+    privateKey,
+    fetchFn: (async (input: RequestInfo | URL) => (routes[`GET ${String(input)}`] ?? routes[`POST ${String(input)}`] ?? (() => json({ message: "unrouted" }, 404)))()) as typeof fetch,
+  });
+  const info = await dispatcher.find("r1");
+  expect(info?.conclusion).toBe("passed");
+  expect(info?.scope).toEqual(scope);
 });
