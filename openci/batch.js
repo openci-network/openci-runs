@@ -4052,7 +4052,7 @@ async function prepareRootfs(input) {
     mountPoints.push(mountPoint);
     readOnlyMounts.push({ hostPath: hostRoot, sandboxPath: mountPoint }, ...shadowHostLibraries(hostRoot, mountPoint, rootDir));
   }
-  const pathEntries = [...mountPoints.map((m) => `${m}/bin`), "/opt/bun/bin", COMPONENT_TOOL_DIR, "$HOME/.cargo/bin", "$PATH", TOOL_DIR];
+  const pathEntries = [...mountPoints.map((m) => `${m}/bin`), "$HOME/.local/bin", "/opt/bun/bin", COMPONENT_TOOL_DIR, "$HOME/.cargo/bin", "$PATH", TOOL_DIR];
   writeFileSync(join4(etc, "profile.d/00-openci.sh"), `export PATH="${pathEntries.join(":")}"
 `);
   const proxyConf = input.proxySocket ? `Acquire::http::Proxy "${PROXY_URL}";
